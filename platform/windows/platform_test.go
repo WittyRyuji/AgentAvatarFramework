@@ -203,3 +203,74 @@ func TestNativeCompositorVisualPreviewIfIrisAssetExists(t *testing.T) {
 		t.Logf("wrote native preview to %s", outPath)
 	}
 }
+
+func TestHasAdjacentMonitorDualScreen(t *testing.T) {
+	// Real dual-monitor layout: primary landscape (left) + vertical portrait (right, negative top Y).
+	disp1 := MonitorInfo{
+		Bounds:  Rect{Left: 0, Top: 0, Right: 3072, Bottom: 1728},
+		Work:    Rect{Left: 0, Top: 0, Right: 3072, Bottom: 1680},
+		Primary: true,
+	}
+	disp2 := MonitorInfo{
+		Bounds:  Rect{Left: 3072, Top: -1092, Right: 4800, Bottom: 1980},
+		Work:    Rect{Left: 3072, Top: -1092, Right: 4800, Bottom: 1980},
+		Primary: false,
+	}
+	all := []MonitorInfo{disp1, disp2}
+
+	if !HasAdjacentMonitor(disp1, all, "right") {
+		t.Fatalf("expected DISPLAY1 right edge to detect adjacent DISPLAY2 seam")
+	}
+	if HasAdjacentMonitor(disp1, all, "left") {
+		t.Fatalf("expected DISPLAY1 left edge to be an outer bezel, not a seam")
+	}
+	if !HasAdjacentMonitor(disp2, all, "left") {
+		t.Fatalf("expected DISPLAY2 left edge to detect adjacent DISPLAY1 seam")
+	}
+	if HasAdjacentMonitor(disp2, all, "right") {
+		t.Fatalf("expected DISPLAY2 right edge to be an outer bezel, not a seam")
+	}
+
+	// Single monitor should report no seams on either side.
+	single := []MonitorInfo{disp1}
+	if HasAdjacentMonitor(disp1, single, "left") || HasAdjacentMonitor(disp1, single, "right") {
+		t.Fatalf("single monitor must not report any adjacent seam")
+	}
+}
+
+func TestClipHorizontalOverhangAndEdgeRecovery(t *testing.T) {
+	// 1. Verify internal seam clipping zeroes overhanging columns while preserving interior pixels.
+	const w, h = 20, 4
+	buf := make([]byte, w*h*4)
+	for i := range buf {
+		buf[i] = 200
+	}
+	ClipHorizontalOverhang(buf, w, h, 3, 4)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			off := (y*w + x) * 4
+			clipped := x < 3 || x >= w-4
+			if clipped && (buf[off] != 0 || buf[off+1] != 0 || buf[off+2] != 0 || buf[off+3] != 0) {
+				t.Fatalf("expected pixel (%d,%d) to be zeroed by seam clip", x, y)
+			}
+			if !clipped && buf[off+3] != 200 {
+				t.Fatalf("expected interior pixel (%d,%d) preserved, got alpha=%d", x, y, buf[off+3])
+			}
+		}
+	}
+
+	// 2. Verify bright white/pink pixel blended in the chroma transition band with #00FF00
+	// does NOT get double-premultiplied into a dark grey/black halo.
+	// ~65% white (1,1,1) + 35% pure green (0,1,0) -> observed (0.65, 1.0, 0.65).
+	pr, pg, pb, pa := chromaKeyRGBA(0.65, 1.0, 0.65, 1.0, true)
+	if pa <= 0.1 || pa >= 0.95 {
+		t.Fatalf("expected partial edge alpha for transition white-on-green, got %.3f", pa)
+	}
+	// Straight R = pr / pa should stay bright (>= 0.90), never darkened by double-premul!
+	if pr/pa < 0.90 || pb/pa < 0.90 {
+		t.Fatalf("expected bright straight edge color (no black halo), got premul=(%.3f,%.3f,%.3f,a=%.3f)", pr, pg, pb, pa)
+	}
+	if pg > pr+0.05 {
+		t.Fatalf("expected green spill suppressed on edge, got pg=%.3f vs pr=%.3f", pg, pr)
+	}
+}

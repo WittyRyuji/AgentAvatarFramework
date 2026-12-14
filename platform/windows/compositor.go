@@ -90,13 +90,47 @@ func chromaKeyRGBA(r, g, b, srcA float32, keyEnabled bool) (float32, float32, fl
 		alpha = 1
 	}
 
+	if alpha < 0.995 {
+		// Over a #00FF00 green screen (R=0, G=1, B=0), observed R and B are already premultiplied
+		// by coverage alpha (R_obs = alpha * R_fg, B_obs = alpha * B_fg), while G_obs = alpha * G_fg + (1 - alpha).
+		// Recovering premultiplied foreground directly avoids double-premultiplying (alpha^2) dark/black halos!
+		pr := r
+		if pr > alpha {
+			pr = alpha
+		}
+		pb := b
+		if pb > alpha {
+			pb = alpha
+		}
+		maxRBp := pr
+		if pb > maxRBp {
+			maxRBp = pb
+		}
+		pg := g - (1.0 - alpha)
+		if pg < 0 {
+			pg = 0
+		}
+		if pg > alpha {
+			pg = alpha
+		}
+		if pg > maxRBp {
+			spill := pg - maxRBp
+			keep := float32(0.05)
+			if alpha < 0.95 {
+				keep = 0.0
+			}
+			pg = maxRBp + spill*keep
+		}
+		// Prevent pure-green residual noise with zero R/B from leaving faint dark alpha pixels.
+		if maxRBp <= 0.004 && pg <= 0.004 && g > 0.25 && alpha < 0.35 {
+			return 0, 0, 0, 0
+		}
+		return pr, pg, pb, alpha
+	}
+
 	if g > maxRB {
 		spill := g - maxRB
-		keep := float32(0.05)
-		if alpha < 0.95 {
-			keep = 0.0
-		}
-		g = maxRB + spill*keep
+		g = maxRB + spill*0.05
 		r += spill * 0.04
 		if r > 1 {
 			r = 1
@@ -106,7 +140,7 @@ func chromaKeyRGBA(r, g, b, srcA float32, keyEnabled bool) (float32, float32, fl
 			b = 1
 		}
 	}
-	return r * alpha, g * alpha, b * alpha, alpha
+	return r, g, b, 1.0
 }
 
 // sampleFrameRGBA bilinearly samples a VideoFrame (NV12 BT.601 limited-range or straight BGRA).
@@ -634,7 +668,7 @@ func renderCharacterGeneral(dst []byte, winW, canvasTop, canvasH int, snap Rende
 				bu, bv := u, v
 				if hasScale {
 					bu = 0.5 + (bu-0.5)*invSc
-					bv = 0.352 + (bv-0.352)*invSc
+					bv = 0.347 + (bv-0.347)*invSc
 				}
 				if hasBounce {
 					bu = 0.5 + (bu-0.5)*invSx
@@ -997,6 +1031,40 @@ func compositeWispPixel(dst []byte, off int, sr, sg, sb, sa float32, behindChar 
 	dst[off+1] = uint8(og*255.0 + 0.5)
 	dst[off+2] = uint8(or*255.0 + 0.5)
 	dst[off+3] = uint8(oa*255.0 + 0.5)
+}
+
+// ClipHorizontalOverhang zeros out [0..clipLeft) and [winW-clipRight..winW) columns in a premultiplied
+// BGRA frame buffer so a side-peeking avatar anchored to an internal multi-monitor seam never bleeds
+// pixels (or mouse hit-test area) onto the adjacent display.
+func ClipHorizontalOverhang(dst []byte, winW, winH, clipLeft, clipRight int) {
+	if winW <= 0 || winH <= 0 || len(dst) < winW*winH*4 {
+		return
+	}
+	if clipLeft < 0 {
+		clipLeft = 0
+	}
+	if clipLeft > winW {
+		clipLeft = winW
+	}
+	if clipRight < 0 {
+		clipRight = 0
+	}
+	if clipRight > winW {
+		clipRight = winW
+	}
+	if clipLeft == 0 && clipRight == 0 {
+		return
+	}
+	rStart := winW - clipRight
+	for y := 0; y < winH; y++ {
+		rowOff := y * winW * 4
+		if clipLeft > 0 {
+			clear(dst[rowOff : rowOff+clipLeft*4])
+		}
+		if clipRight > 0 && rStart < winW {
+			clear(dst[rowOff+rStart*4 : rowOff+winW*4])
+		}
+	}
 }
 
 func maxF32(a, b float32) float32 {

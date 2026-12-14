@@ -52,6 +52,10 @@ var (
 	procGetCursorPos           = modUser32.NewProc("GetCursorPos")
 	procGetAsyncKeyState       = modUser32.NewProc("GetAsyncKeyState")
 	procSystemParametersInf    = modUser32.NewProc("SystemParametersInfoW")
+	procMonitorFromWindow      = modUser32.NewProc("MonitorFromWindow")
+	procMonitorFromPoint       = modUser32.NewProc("MonitorFromPoint")
+	procGetMonitorInfoW        = modUser32.NewProc("GetMonitorInfoW")
+	procEnumDisplayMonitors    = modUser32.NewProc("EnumDisplayMonitors")
 	procSetWindowPos           = modUser32.NewProc("SetWindowPos")
 	procSendInput              = modUser32.NewProc("SendInput")
 	procGetMessageW            = modUser32.NewProc("GetMessageW")
@@ -154,6 +158,20 @@ const (
 // Rect represents a screen rectangle in physical pixels.
 type Rect struct {
 	Left, Top, Right, Bottom int32
+}
+
+// MonitorInfo describes one physical display's full bounds and taskbar-excluded work area.
+type MonitorInfo struct {
+	Bounds  Rect
+	Work    Rect
+	Primary bool
+}
+
+type winMonitorInfo struct {
+	CbSize    uint32
+	RcMonitor Rect
+	RcWork    Rect
+	DwFlags   uint32
 }
 
 type winPoint struct {
@@ -309,7 +327,7 @@ func NotifyExistingWindow() bool {
 	return true
 }
 
-// GetWorkArea returns the desktop work area (excluding taskbar) in physical pixels.
+// GetWorkArea returns the primary desktop work area (excluding taskbar) in physical pixels.
 func GetWorkArea() Rect {
 	var wa Rect
 	r, _, _ := procSystemParametersInf.Call(spiGetWorkArea, 0, uintptr(unsafe.Pointer(&wa)), 0)
@@ -317,6 +335,90 @@ func GetWorkArea() Rect {
 		return Rect{Left: 0, Top: 0, Right: 1920, Bottom: 1040}
 	}
 	return wa
+}
+
+func monitorInfoFromHandle(hMon uintptr) (MonitorInfo, bool) {
+	if hMon == 0 {
+		return MonitorInfo{}, false
+	}
+	var mi winMonitorInfo
+	mi.CbSize = uint32(unsafe.Sizeof(mi))
+	r, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi)))
+	if r == 0 {
+		return MonitorInfo{}, false
+	}
+	return MonitorInfo{
+		Bounds:  mi.RcMonitor,
+		Work:    mi.RcWork,
+		Primary: (mi.DwFlags & 1) != 0,
+	}, true
+}
+
+// GetMonitorForWindow returns the monitor (bounds + work area) currently hosting hwnd.
+func GetMonitorForWindow(hwnd uintptr) MonitorInfo {
+	const monitorDefaultToNearest = 2
+	if hwnd != 0 {
+		hMon, _, _ := procMonitorFromWindow.Call(hwnd, monitorDefaultToNearest)
+		if mi, ok := monitorInfoFromHandle(hMon); ok {
+			return mi
+		}
+	}
+	wa := GetWorkArea()
+	return MonitorInfo{Bounds: wa, Work: wa, Primary: true}
+}
+
+// GetWorkAreaForPoint returns the monitor work area nearest to physical screen coordinate (x, y).
+func GetWorkAreaForPoint(x, y int32) Rect {
+	const monitorDefaultToNearest = 2
+	// POINT packed into a single 64-bit register on amd64: low 32 bits = X, high 32 bits = Y.
+	packed := uintptr(uint32(x)) | (uintptr(uint32(y)) << 32)
+	hMon, _, _ := procMonitorFromPoint.Call(packed, monitorDefaultToNearest)
+	if mi, ok := monitorInfoFromHandle(hMon); ok {
+		return mi.Work
+	}
+	return GetWorkArea()
+}
+
+// GetAllMonitors enumerates all active monitors on the virtual desktop.
+func GetAllMonitors() []MonitorInfo {
+	var out []MonitorInfo
+	cb := syscall.NewCallback(func(hMon uintptr, _ uintptr, _ uintptr, _ uintptr) uintptr {
+		if mi, ok := monitorInfoFromHandle(hMon); ok {
+			out = append(out, mi)
+		}
+		return 1
+	})
+	procEnumDisplayMonitors.Call(0, 0, cb, 0)
+	if len(out) == 0 {
+		wa := GetWorkArea()
+		out = append(out, MonitorInfo{Bounds: wa, Work: wa, Primary: true})
+	}
+	return out
+}
+
+// HasAdjacentMonitor reports whether cur has another monitor touching its "left" or "right" edge
+// (an internal multi-monitor seam rather than a physical outer screen bezel).
+func HasAdjacentMonitor(cur MonitorInfo, all []MonitorInfo, side string) bool {
+	for _, m := range all {
+		if m.Bounds == cur.Bounds {
+			continue
+		}
+		// Vertical overlap check.
+		if m.Bounds.Bottom <= cur.Bounds.Top || m.Bounds.Top >= cur.Bounds.Bottom {
+			continue
+		}
+		switch side {
+		case "right":
+			if m.Bounds.Left >= cur.Bounds.Right-8 && m.Bounds.Left <= cur.Bounds.Right+8 {
+				return true
+			}
+		case "left":
+			if m.Bounds.Right >= cur.Bounds.Left-8 && m.Bounds.Right <= cur.Bounds.Left+8 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // GetCursorPos returns the current screen cursor position in physical pixels.
@@ -438,7 +540,6 @@ func IsWindowAliveAndVisible(hwnd uintptr) bool {
 // GetPerchableTopWindow finds the frontmost visible desktop window suitable for window-top perching.
 func GetPerchableTopWindow(selfHwnd uintptr, petPhysW, petPhysH int) (uintptr, Rect, bool) {
 	selfPID := getWindowPID(selfHwnd)
-	wa := GetWorkArea()
 	minWinW := petPhysW + 40
 
 	var foundHwnd uintptr
@@ -478,7 +579,9 @@ func GetPerchableTopWindow(selfHwnd uintptr, petPhysW, petPhysH int) (uintptr, R
 		if winW < minWinW || winH < 180 {
 			return false
 		}
-		if rc.Right <= wa.Left+80 || rc.Left >= wa.Right-80 {
+		// Check overlap against the candidate window's own monitor work area (supports multi-monitor!).
+		mwa := GetMonitorForWindow(hwnd).Work
+		if rc.Right <= mwa.Left+80 || rc.Left >= mwa.Right-80 {
 			return false
 		}
 		foundHwnd = hwnd

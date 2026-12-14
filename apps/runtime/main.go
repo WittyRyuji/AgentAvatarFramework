@@ -78,6 +78,8 @@ type runtimeController struct {
 	warpAmount    float32
 	warpActive    bool
 	safeInsets    win.SafeInsets
+	seamClipLeft  int
+	seamClipRight int
 	perchHWND     uintptr
 	perchRelX     float64
 
@@ -190,13 +192,14 @@ func (c *runtimeController) capabilities() win.MenuCapabilities {
 }
 
 func (c *runtimeController) homePositionForSize(physW, physH int) (int, int) {
-	wa := win.GetWorkArea()
 	cfg := c.stage.Config()
 	if cfg.HasHome {
+		wa := win.GetWorkAreaForPoint(int32(cfg.HomeX), int32(cfg.HomeY))
 		x := max(int(wa.Left), min(int(wa.Right)-physW, cfg.HomeX))
 		y := max(int(wa.Top), min(int(wa.Bottom)-physH, cfg.HomeY))
 		return x, y
 	}
+	wa := win.GetWorkArea()
 	return int(wa.Right) - physW - 24, int(wa.Bottom) - physH - 12
 }
 
@@ -286,6 +289,7 @@ func (c *runtimeController) renderLoop() {
 		warp := c.warpAmount
 		timeSec := float32(now.Sub(c.startedAt).Seconds())
 		safe := c.safeInsets
+		clipL, clipR := c.seamClipLeft, c.seamClipRight
 		menu := win.ContextMenuState{
 			Open:          c.menuOpen,
 			AnchorX:       c.menuX,
@@ -314,6 +318,9 @@ func (c *runtimeController) renderLoop() {
 				MultiAgent: maScene,
 			})
 		})
+		if clipL > 0 || clipR > 0 {
+			win.ClipHorizontalOverhang(frameBuf, physW, physH, clipL, clipR)
+		}
 
 		hits := win.RenderUIOverlay(frameBuf, win.UIOverlayInput{
 			WinW:       physW,
@@ -524,8 +531,28 @@ func (c *runtimeController) onMouseUp(x, y int) {
 
 	if wasDragging {
 		if rc, ok := win.GetWindowRect(c.win.HWND()); ok {
-			if stage.IsStandingFullBody(c.stage.Behavior()) {
+			beh := c.stage.Behavior()
+			if stage.IsStandingFullBody(beh) {
 				c.stage.RememberWorkstation(int(rc.Left), int(rc.Top))
+			} else if beh == "peek_window_top" {
+				c.mu.Lock()
+				hwnd := c.perchHWND
+				c.mu.Unlock()
+				if hwnd != 0 {
+					if fgRC, ok := win.GetVisibleWindowRect(hwnd); ok {
+						wa := win.GetMonitorForWindow(hwnd).Work
+						visLeft := max(int(wa.Left), int(fgRC.Left))
+						visRight := min(int(wa.Right), int(fgRC.Right))
+						if visRight > visLeft {
+							centerX := float64(rc.Left+rc.Right) * 0.5
+							rel := (centerX - float64(visLeft)) / float64(visRight-visLeft)
+							rel = math.Max(0.08, math.Min(0.92, rel))
+							c.mu.Lock()
+							c.perchRelX = rel
+							c.mu.Unlock()
+						}
+					}
+				}
 			}
 		}
 		return
@@ -792,6 +819,8 @@ func (c *runtimeController) detachToStanding() {
 	c.constrain = ""
 	c.curScale = 1.0
 	c.safeInsets = win.SafeInsets{}
+	c.seamClipLeft = 0
+	c.seamClipRight = 0
 	c.perchHWND = 0
 	c.mu.Unlock()
 	c.stage.SetBehavior("roam_idle")
@@ -836,11 +865,53 @@ func (c *runtimeController) returnHome(resetCorner bool) {
 		c.mu.Lock()
 		c.curScale = 1.0
 		c.safeInsets = win.SafeInsets{}
+		c.seamClipLeft = 0
+		c.seamClipRight = 0
 		c.perchHWND = 0
 		c.mu.Unlock()
 		win.MoveWindowPhysical(c.win.HWND(), int32(hx), int32(hy))
 		c.stage.SetBehavior("home")
 	})
+}
+
+func computeWindowTopPlacement(fgRC, wa win.Rect, physW, physH int, relX float64) (int, int, float64) {
+	const (
+		winLedgeFrac = 0.399 // measured solid flat cutoff in green_peek_window_top (0.08 + 0.92 * 0.347)
+		winHeadFrac  = 0.285
+	)
+	if relX < 0.08 {
+		relX = 0.08
+	} else if relX > 0.92 {
+		relX = 0.92
+	}
+	headroom := float64(fgRC.Top - wa.Top)
+	fullHeadH := winHeadFrac * float64(physH)
+	scale := 1.0
+	if fullHeadH > 1 {
+		scale = headroom / fullHeadH
+	}
+	if scale < 0.42 {
+		scale = 0.42
+	} else if scale > 1.0 {
+		scale = 1.0
+	}
+	visLeft := max(int(wa.Left), int(fgRC.Left))
+	visRight := min(int(wa.Right), int(fgRC.Right))
+	if visRight < visLeft {
+		visLeft, visRight = int(fgRC.Left), int(fgRC.Right)
+	}
+	effHalfW := int(math.Round(float64(physW) * scale * 0.46))
+	centerX := visLeft + int(math.Round(float64(visRight-visLeft)*relX))
+	if visRight-visLeft > effHalfW*2 {
+		centerX = max(visLeft+effHalfW, min(visRight-effHalfW, centerX))
+	}
+	targetX := centerX - physW/2
+	targetY := int(fgRC.Top) - int(math.Round(float64(physH)*winLedgeFrac))
+	minTop := int(wa.Top) - int(math.Round(float64(physH)*(winLedgeFrac-winHeadFrac*scale)))
+	if targetY < minTop {
+		targetY = minTop
+	}
+	return targetX, targetY, scale
 }
 
 func (c *runtimeController) startBehavior(beh string) {
@@ -849,14 +920,29 @@ func (c *runtimeController) startBehavior(beh string) {
 	}
 	c.cancelStroll()
 	caps := c.capabilities()
-	wa := win.GetWorkArea()
+	curMon := win.GetMonitorForWindow(c.win.HWND())
+	allMons := win.GetAllMonitors()
+	wa := curMon.Work
 	physW, physH := c.win.LogicalToPhysical(c.width, c.height)
 
 	if beh == "peek_side" {
-		if c.rng.Intn(2) == 0 {
-			beh = "peek_right"
-		} else {
+		// Always stay on Iris's active monitor and toggle cleanly between its left & right edges.
+		curBeh := c.stage.Behavior()
+		switch curBeh {
+		case "peek_right":
 			beh = "peek_left"
+		case "peek_left":
+			beh = "peek_right"
+		default:
+			curCenter := int(wa.Right)
+			if rc, ok := win.GetWindowRect(c.win.HWND()); ok {
+				curCenter = int(rc.Left+rc.Right) / 2
+			}
+			if curCenter < int(wa.Left+wa.Right)/2 {
+				beh = "peek_left"
+			} else {
+				beh = "peek_right"
+			}
 		}
 	}
 
@@ -870,6 +956,8 @@ func (c *runtimeController) startBehavior(beh string) {
 		c.strollCancel = ch
 		c.curScale = 1.0
 		c.safeInsets = win.SafeInsets{}
+		c.seamClipLeft = 0
+		c.seamClipRight = 0
 		c.mu.Unlock()
 		rc, ok := win.GetWindowRect(c.win.HWND())
 		if !ok {
@@ -894,7 +982,6 @@ func (c *runtimeController) startBehavior(beh string) {
 				curX += dir * 2.2
 				if (dir > 0 && curX >= float64(targetX)) || (dir < 0 && curX <= float64(targetX)) {
 					win.MoveWindowPhysical(c.win.HWND(), int32(targetX), rc.Top)
-					// Transition cleanly into roam_idle — NEVER overwriting memorized workstation!
 					c.stage.SetBehavior("stroll_stop")
 					return
 				}
@@ -906,17 +993,41 @@ func (c *runtimeController) startBehavior(beh string) {
 		if !caps.HasPeekSide {
 			return
 		}
-		y := int(wa.Top) + 80 + c.rng.Intn(max(1, int(wa.Bottom-wa.Top)-physH-120))
-		x := int(wa.Right) - int(float64(physW)*0.68)
-		insets := win.SafeInsets{Right: 0.32}
-		if beh == "peek_left" {
-			x = int(wa.Left) - int(float64(physW)*0.32)
-			insets = win.SafeInsets{Left: 0.32}
+		// Stay strictly on Iris's current monitor; if that side borders another display (an internal seam),
+		// clip the overhanging pixel columns cleanly so zero pixels bleed across onto the adjacent screen.
+		mwa := curMon.Work
+		minY := int(mwa.Top) + 20
+		maxY := max(minY, int(mwa.Bottom)-physH)
+		y := minY
+		if maxY > minY {
+			y = minY + c.rng.Intn(maxY-minY)
+		}
+		var x int
+		var insets win.SafeInsets
+		var clipL, clipR int
+		if beh == "peek_right" {
+			x = int(mwa.Right) - int(math.Round(float64(physW)*0.930))
+			insets = win.SafeInsets{Right: 0.070}
+			if win.HasAdjacentMonitor(curMon, allMons, "right") {
+				if over := (x + physW) - int(curMon.Bounds.Right); over > 0 {
+					clipR = over
+				}
+			}
+		} else {
+			x = int(mwa.Left) - int(math.Round(float64(physW)*0.070))
+			insets = win.SafeInsets{Left: 0.070}
+			if win.HasAdjacentMonitor(curMon, allMons, "left") {
+				if over := int(curMon.Bounds.Left) - x; over > 0 {
+					clipL = over
+				}
+			}
 		}
 		c.warpTeleport(func() {
 			c.mu.Lock()
 			c.curScale = 1.0
 			c.safeInsets = insets
+			c.seamClipLeft = clipL
+			c.seamClipRight = clipR
 			c.mu.Unlock()
 			win.MoveWindowPhysical(c.win.HWND(), int32(x), int32(y))
 			c.stage.SetBehavior(beh)
@@ -926,12 +1037,19 @@ func (c *runtimeController) startBehavior(beh string) {
 		if !caps.HasPeekBottom {
 			return
 		}
-		x := int(wa.Left) + 80 + c.rng.Intn(max(1, int(wa.Right-wa.Left)-physW-160))
-		y := int(wa.Bottom) - int(float64(physH)*0.56)
+		minX := int(wa.Left) + 40
+		maxX := max(minX, int(wa.Right)-physW-40)
+		x := minX
+		if maxX > minX {
+			x = minX + c.rng.Intn(maxX-minX)
+		}
+		y := int(wa.Bottom) - int(math.Round(float64(physH)*0.936))
 		c.warpTeleport(func() {
 			c.mu.Lock()
 			c.curScale = 1.0
-			c.safeInsets = win.SafeInsets{Bottom: 0.44}
+			c.safeInsets = win.SafeInsets{Bottom: 0.064}
+			c.seamClipLeft = 0
+			c.seamClipRight = 0
 			c.mu.Unlock()
 			win.MoveWindowPhysical(c.win.HWND(), int32(x), int32(y))
 			c.stage.SetBehavior("peek_bottom")
@@ -945,17 +1063,19 @@ func (c *runtimeController) startBehavior(beh string) {
 		if !ok {
 			return
 		}
-		relX := 0.35 + c.rng.Float64()*0.30
-		x := int(rc.Left) + int(float64(rc.Right-rc.Left)*relX) - physW/2
-		y := int(rc.Top) - int(float64(physH)*0.40)
+		targetWA := win.GetMonitorForWindow(hwnd).Work
+		relX := 0.62
+		x, y, sc := computeWindowTopPlacement(rc, targetWA, physW, physH, relX)
 		ch := make(chan struct{})
 		c.warpTeleport(func() {
 			c.mu.Lock()
 			c.strollCancel = ch
 			c.perchHWND = hwnd
 			c.perchRelX = relX
-			c.curScale = 0.76
+			c.curScale = sc
 			c.safeInsets = win.SafeInsets{}
+			c.seamClipLeft = 0
+			c.seamClipRight = 0
 			c.mu.Unlock()
 			win.MoveWindowPhysical(c.win.HWND(), int32(x), int32(y))
 			c.stage.SetBehavior("peek_window_top")
@@ -990,8 +1110,11 @@ func (c *runtimeController) trackPerchWindow(target uintptr, ch chan struct{}) {
 				continue
 			}
 			physW, physH := c.win.LogicalToPhysical(c.width, c.height)
-			x := int(rc.Left) + int(float64(rc.Right-rc.Left)*relX) - physW/2
-			y := int(rc.Top) - int(float64(physH)*0.40)
+			targetWA := win.GetMonitorForWindow(target).Work
+			x, y, sc := computeWindowTopPlacement(rc, targetWA, physW, physH, relX)
+			c.mu.Lock()
+			c.curScale = sc
+			c.mu.Unlock()
 			win.MoveWindowPhysical(c.win.HWND(), int32(x), int32(y))
 		}
 	}
