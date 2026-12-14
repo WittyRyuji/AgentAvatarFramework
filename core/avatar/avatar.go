@@ -21,10 +21,12 @@ const (
 )
 
 // ClipRef represents a media reference in avatar.toml.
-// Accepts either a bare string ("assets/video/idle.mp4") or an inline table ({ src = "...", speed = 1.45 }).
+// Accepts either a bare string ("assets/video/idle.mp4") or an inline table ({ src = "...", speed = 1.45, loop_end_ms = 3667 }).
 type ClipRef struct {
-	Src   string  `toml:"src" json:"src"`
-	Speed float64 `toml:"speed" json:"speed"`
+	Src         string  `toml:"src" json:"src"`
+	Speed       float64 `toml:"speed" json:"speed"`
+	LoopStartMS int     `toml:"loop_start_ms" json:"loopStartMs,omitempty"`
+	LoopEndMS   int     `toml:"loop_end_ms" json:"loopEndMs,omitempty"`
 }
 
 // UnmarshalTOML allows ergonomic string-or-table TOML syntax for ClipRef.
@@ -49,9 +51,26 @@ func (c *ClipRef) UnmarshalTOML(v any) error {
 				c.Speed = float64(sp)
 			}
 		}
+		if st, ok := parseIntAny(val["loop_start_ms"]); ok && st >= 0 {
+			c.LoopStartMS = st
+		}
+		if en, ok := parseIntAny(val["loop_end_ms"]); ok && en > 0 {
+			c.LoopEndMS = en
+		}
 		return nil
 	default:
 		return fmt.Errorf("clip reference must be a string path or {src, speed} table, got %T", v)
+	}
+}
+
+func parseIntAny(v any) (int, bool) {
+	switch n := v.(type) {
+	case int64:
+		return int(n), true
+	case float64:
+		return int(n), true
+	default:
+		return 0, false
 	}
 }
 

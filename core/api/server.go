@@ -15,12 +15,13 @@ import (
 
 // ServerConfig configures the embedded single-process AAF local API server.
 type ServerConfig struct {
-	Version     string
-	Token       string
-	DebugNoAuth bool
-	Flow        *eventflow.Engine
-	Packs       *avatar.Store
-	OnPackSwap  func(*avatar.Pack)
+	Version       string
+	Token         string
+	DebugNoAuth   bool
+	Flow          *eventflow.Engine
+	Packs         *avatar.Store
+	OnPackSwap    func(*avatar.Pack)
+	OnPackInstall func(archivePath string) error
 }
 
 type HealthResponse struct {
@@ -58,6 +59,18 @@ type PreviewPackRequest struct {
 	DraftDir string       `json:"draftDir,omitempty" doc:"Unpacked Studio draft directory containing avatar.toml"`
 	State    schema.State `json:"state,omitempty" doc:"Optional simulated state to trigger in preview"`
 	Clear    bool         `json:"clear,omitempty" doc:"Set true to exit preview and restore regular active pack"`
+}
+
+type InstallPackRequest struct {
+	ArchivePath string `json:"archivePath" doc:"Local path to a validated .aafpack archive to install"`
+	Activate    bool   `json:"activate,omitempty" doc:"Set true to immediately activate the newly installed pack"`
+}
+
+func (r InstallPackRequest) Validate() []schema.ValidationIssue {
+	if strings.TrimSpace(r.ArchivePath) == "" {
+		return []schema.ValidationIssue{{Loc: []string{"body", "archivePath"}, Msg: "archivePath is required", Type: "missing"}}
+	}
+	return nil
 }
 
 // NewServer constructs the full AAF v1 Router wired to core/eventflow and core/avatar.
@@ -182,6 +195,34 @@ func NewServer(cfg ServerConfig) *Router {
 					State:       req.State,
 					Reason:      "immediate",
 				})
+			}
+			return p.Summary(), nil
+		})
+
+	Post(r, "/v1/packs/install", "Install an .aafpack archive into the runtime store and optionally hot-activate it", true,
+		func(_ context.Context, req InstallPackRequest) (avatar.PackSummary, error) {
+			if cfg.Packs == nil {
+				return avatar.PackSummary{}, &HTTPError{Code: http.StatusNotFound, Message: "pack store unavailable"}
+			}
+			arch := strings.TrimSpace(req.ArchivePath)
+			p, err := cfg.Packs.InstallArchive(arch)
+			if err != nil {
+				return avatar.PackSummary{}, &HTTPError{
+					Code:    http.StatusUnprocessableEntity,
+					Message: "invalid_pack",
+					Detail:  []schema.ValidationIssue{{Loc: []string{"body", "archivePath"}, Msg: err.Error(), Type: "pack_validation"}},
+				}
+			}
+			if cfg.OnPackInstall != nil {
+				_ = cfg.OnPackInstall(arch)
+			}
+			if req.Activate {
+				if activated, err := cfg.Packs.Activate(p.Config.Meta.ID); err == nil {
+					p = activated
+					if cfg.OnPackSwap != nil {
+						cfg.OnPackSwap(p)
+					}
+				}
 			}
 			return p.Summary(), nil
 		})

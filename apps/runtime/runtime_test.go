@@ -18,7 +18,7 @@ func TestComputeWindowTopPlacementMultiMonitor(t *testing.T) {
 	// 1. Primary monitor with plenty of headroom -> full scale 1.0, ledge aligned to fgRC.Top.
 	wa1 := win.Rect{Left: 0, Top: 0, Right: 3072, Bottom: 1680}
 	fg1 := win.Rect{Left: 400, Top: 320, Right: 1800, Bottom: 1200}
-	x1, y1, sc1 := computeWindowTopPlacement(fg1, wa1, physW, physH, 0.62)
+	x1, y1, sc1 := computeWindowTopPlacement(fg1, wa1, physW, physH, 0.62, defaultAnchors())
 	if math.Abs(sc1-1.0) > 1e-6 {
 		t.Fatalf("expected full scale 1.0 with 320px headroom, got %.3f", sc1)
 	}
@@ -32,7 +32,7 @@ func TestComputeWindowTopPlacementMultiMonitor(t *testing.T) {
 
 	// 2. Maximized / tight-headroom window (Top == wa.Top) -> clamped cleanly to min scale 0.42.
 	fgMax := win.Rect{Left: 0, Top: 0, Right: 3072, Bottom: 1680}
-	_, _, scMax := computeWindowTopPlacement(fgMax, wa1, physW, physH, 0.5)
+	_, _, scMax := computeWindowTopPlacement(fgMax, wa1, physW, physH, 0.5, defaultAnchors())
 	if math.Abs(scMax-0.42) > 1e-6 {
 		t.Fatalf("expected clamped min scale 0.42 when headroom=0, got %.3f", scMax)
 	}
@@ -40,7 +40,7 @@ func TestComputeWindowTopPlacementMultiMonitor(t *testing.T) {
 	// 3. Secondary vertical monitor with negative Top Y (-1092).
 	wa2 := win.Rect{Left: 3072, Top: -1092, Right: 4800, Bottom: 1980}
 	fg2 := win.Rect{Left: 3200, Top: -600, Right: 4600, Bottom: 800}
-	x2, y2, sc2 := computeWindowTopPlacement(fg2, wa2, physW, physH, 0.62)
+	x2, y2, sc2 := computeWindowTopPlacement(fg2, wa2, physW, physH, 0.62, defaultAnchors())
 	if math.Abs(sc2-1.0) > 1e-6 {
 		t.Fatalf("expected full scale 1.0 on secondary monitor (492px headroom), got %.3f", sc2)
 	}

@@ -388,19 +388,21 @@ func loadStaticImageFrame(path string) (*VideoFrame, error) {
 }
 
 type videoSlot struct {
-	clipKey    string
-	path       string
-	reader     *MFVideoReader
-	frame      VideoFrame
-	hasFrame   bool
-	keyEnabled bool
-	flipX      bool
-	loop       bool
-	speed      float64
-	startedAt  time.Time
-	lastTsNs   int64
-	ended      bool
-	onEnd      func()
+	clipKey     string
+	path        string
+	reader      *MFVideoReader
+	frame       VideoFrame
+	hasFrame    bool
+	keyEnabled  bool
+	flipX       bool
+	loop        bool
+	speed       float64
+	loopStartNs int64
+	loopEndNs   int64
+	startedAt   time.Time
+	lastTsNs    int64
+	ended       bool
+	onEnd       func()
 }
 
 func (s *videoSlot) close() {
@@ -411,6 +413,52 @@ func (s *videoSlot) close() {
 	s.frame.Data = nil
 	s.hasFrame = false
 	s.onEnd = nil
+}
+
+func (s *videoSlot) rewindLoop() (int64, bool) {
+	if err := s.reader.Rewind(); err != nil {
+		if s.path != "" {
+			s.reader.Close()
+			s.reader = nil
+			if rd, openErr := openMFVideoReader(s.path); openErr == nil {
+				s.reader = rd
+			} else {
+				return 0, false
+			}
+		} else {
+			return 0, false
+		}
+	}
+	// Advance past Rewind latency so timestamps after loop wrap stay lock-stepped without burst catch-up.
+	baseStart := time.Now()
+	if s.loopStartNs > 0 {
+		sp := s.speed
+		if sp <= 0.1 {
+			sp = 1.0
+		}
+		for i := 0; i < 64; i++ {
+			if len(s.frame.Data) != len(s.reader.buf) {
+				s.frame.Data = make([]byte, len(s.reader.buf))
+			}
+			_, tsNs, eof, err := s.reader.NextFrameInto(s.frame.Data)
+			if err != nil || eof {
+				break
+			}
+			s.lastTsNs = tsNs
+			if tsNs >= s.loopStartNs {
+				s.frame.Width = s.reader.width
+				s.frame.Height = s.reader.height
+				s.frame.Stride = s.reader.stride
+				s.frame.IsNV12 = s.reader.isNV12
+				s.hasFrame = true
+				s.startedAt = time.Now().Add(-time.Duration(float64(tsNs) / sp))
+				return tsNs, true
+			}
+		}
+	}
+	s.startedAt = baseStart
+	s.lastTsNs = -1
+	return 0, true
 }
 
 func (s *videoSlot) advance(now time.Time) (bool, func()) {
@@ -427,6 +475,14 @@ func (s *videoSlot) advance(now time.Time) (bool, func()) {
 		if s.hasFrame && s.lastTsNs >= elapsedNs {
 			break
 		}
+		if s.loop && s.loopEndNs > 0 && s.hasFrame && s.lastTsNs >= s.loopEndNs {
+			if newElapsed, ok := s.rewindLoop(); ok {
+				elapsedNs = newElapsed
+				changed = true
+				continue
+			}
+			return changed, nil
+		}
 		if len(s.frame.Data) != len(s.reader.buf) {
 			s.frame.Data = make([]byte, len(s.reader.buf))
 		}
@@ -439,24 +495,12 @@ func (s *videoSlot) advance(now time.Time) (bool, func()) {
 		}
 		if eof {
 			if s.loop {
-				if err := s.reader.Rewind(); err != nil {
-					if s.path != "" {
-						s.reader.Close()
-						s.reader = nil
-						if rd, openErr := openMFVideoReader(s.path); openErr == nil {
-							s.reader = rd
-							s.startedAt = now
-							s.lastTsNs = -1
-							elapsedNs = 0
-							continue
-						}
-					}
-					return changed, nil
+				if newElapsed, ok := s.rewindLoop(); ok {
+					elapsedNs = newElapsed
+					changed = true
+					continue
 				}
-				s.startedAt = now
-				s.lastTsNs = -1
-				elapsedNs = 0
-				continue
+				return changed, nil
 			}
 			s.ended = true
 			cb := s.onEnd
@@ -560,6 +604,24 @@ func (e *VideoEngine) ActiveFlipX() bool {
 		return e.active.flipX
 	}
 	return false
+}
+
+// SetClipLoopWindow configures an optional [startMS, endMS] loop window for the matching playing clip.
+func (e *VideoEngine) SetClipLoopWindow(clipKey string, startMS, endMS int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	apply := func(sl *videoSlot) {
+		if sl != nil && sl.clipKey == clipKey {
+			if startMS > 0 {
+				sl.loopStartNs = int64(startMS) * 1_000_000
+			}
+			if endMS > 0 {
+				sl.loopEndNs = int64(endMS) * 1_000_000
+			}
+		}
+	}
+	apply(e.active)
+	apply(e.next)
 }
 
 func (e *VideoEngine) PlayClip(clipKey, path string, loop bool, speed float64, flipX, keyEnabled bool, onEnd func()) bool {

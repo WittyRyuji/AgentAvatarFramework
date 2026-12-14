@@ -15,6 +15,11 @@ type MediaPlayer interface {
 	SetPaused(paused bool)
 }
 
+// LoopWindowMediaPlayer is an optional MediaPlayer extension supporting custom [startMS, endMS] loop points.
+type LoopWindowMediaPlayer interface {
+	SetClipLoopWindow(key string, startMS, endMS int)
+}
+
 // AudioPlayer is the Layer 3 platform contract for async non-blocking audio cues.
 type AudioPlayer interface {
 	PlayCue(mainAbsPath, subAbsPath string, volume int)

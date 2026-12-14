@@ -95,8 +95,8 @@ fallback_image = "assets/anchors/P_Green_Idle.jpg"
 # Optional autonomous desktop behaviors
 [behaviors.stroll]
 enabled = true
-walk = { src = "assets/video/green_walk_side.mp4", speed = 1.0 }
-stop = { src = "assets/video/green_walk_to_idle.mp4", speed = 1.0 }
+walk = { src = "assets/video/green_walk_side.mp4", speed = 1.45, loop_end_ms = 3585 }
+stop = { src = "assets/video/green_walk_to_idle.mp4", speed = 1.65 }
 
 [behaviors.peek]
 enabled = true

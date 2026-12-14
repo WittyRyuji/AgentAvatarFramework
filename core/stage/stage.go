@@ -29,6 +29,7 @@ type Stage struct {
 	displayState   schema.State
 	currentPose    schema.State
 	behavior       string // home | roam_idle | stroll | stroll_stop | peek_right | peek_left | peek_bottom | peek_window_top
+	behaviorFlipX  bool
 	lastSeq        uint64
 	unread         []schema.SessionSnapshot
 	activeSessions []schema.SessionSnapshot
@@ -127,8 +128,14 @@ func (s *Stage) Behavior() string {
 
 // SetBehavior transitions behavior without overwriting memorized workstation coordinates.
 func (s *Stage) SetBehavior(beh string) {
+	s.SetBehaviorWithFlip(beh, false)
+}
+
+// SetBehaviorWithFlip transitions behavior with explicit horizontal facing (e.g. stroll right vs left).
+func (s *Stage) SetBehaviorWithFlip(beh string, flipX bool) {
 	s.mu.Lock()
 	s.behavior = beh
+	s.behaviorFlipX = flipX
 	if beh == "home" && s.serverState != "" && s.serverState != schema.StateDone {
 		s.displayState = s.serverState
 	}
@@ -269,6 +276,7 @@ func (s *Stage) ApplyAnimGraph() {
 	fallbackSt := s.serverFallback
 	pose := s.currentPose
 	beh := s.behavior
+	flipX := s.behaviorFlipX
 	s.mu.RUnlock()
 	if p == nil || media == nil {
 		return
@@ -279,7 +287,7 @@ func (s *Stage) ApplyAnimGraph() {
 
 	// Handle optional idle behaviors (stroll / peek) only when idle and configured in avatar.toml.
 	if wantSt == schema.StateIdle && beh != "home" && beh != "roam_idle" {
-		if s.applyBehaviorClip(p, media, beh, chroma) {
+		if s.applyBehaviorClip(p, media, beh, flipX, chroma) {
 			return
 		}
 	}
@@ -288,7 +296,7 @@ func (s *Stage) ApplyAnimGraph() {
 	playPrimary := func() bool {
 		if slot.Loop != nil && !slot.Loop.IsEmpty() {
 			abs := filepath.Join(p.RootDir, filepath.FromSlash(slot.Loop.Src))
-			return media.PlayClip("state:"+string(resolvedSt)+":loop", abs, true, slot.Loop.EffectiveSpeed(), false, chroma, nil)
+			return s.playClipRef("state:"+string(resolvedSt)+":loop", abs, true, slot.Loop, false, chroma, nil)
 		}
 		if slot.Once != nil && !slot.Once.IsEmpty() {
 			abs := filepath.Join(p.RootDir, filepath.FromSlash(slot.Once.Src))
@@ -350,17 +358,38 @@ func (s *Stage) ApplyAnimGraph() {
 	playPrimary()
 }
 
-func (s *Stage) applyBehaviorClip(p *avatar.Pack, media MediaPlayer, beh string, chroma bool) bool {
+func (s *Stage) playClipRef(key, abs string, loop bool, ref *avatar.ClipRef, flipX, chroma bool, onEnd func()) bool {
+	if !s.media.PlayClip(key, abs, loop, ref.EffectiveSpeed(), flipX, chroma, onEnd) {
+		return false
+	}
+	if ref != nil && (ref.LoopStartMS > 0 || ref.LoopEndMS > 0) {
+		if lwp, ok := s.media.(LoopWindowMediaPlayer); ok {
+			lwp.SetClipLoopWindow(key, ref.LoopStartMS, ref.LoopEndMS)
+		}
+	}
+	return true
+}
+
+func (s *Stage) applyBehaviorClip(p *avatar.Pack, media MediaPlayer, beh string, flipX bool, chroma bool) bool {
 	switch beh {
 	case "stroll":
 		if st := p.Config.Behaviors.Stroll; st != nil && (st.Enabled == nil || *st.Enabled) && st.Walk != nil && !st.Walk.IsEmpty() {
 			abs := filepath.Join(p.RootDir, filepath.FromSlash(st.Walk.Src))
-			return media.PlayClip("beh:stroll", abs, true, st.Walk.EffectiveSpeed(), false, chroma, nil)
+			key := "beh:stroll:L"
+			if flipX {
+				key = "beh:stroll:R"
+			}
+			return s.playClipRef(key, abs, true, st.Walk, flipX, chroma, nil)
 		}
 	case "stroll_stop":
 		if st := p.Config.Behaviors.Stroll; st != nil && (st.Enabled == nil || *st.Enabled) && st.Stop != nil && !st.Stop.IsEmpty() {
+			media.SetMixDuration(70 * time.Millisecond)
 			abs := filepath.Join(p.RootDir, filepath.FromSlash(st.Stop.Src))
-			return media.PlayClip("beh:stroll_stop", abs, false, st.Stop.EffectiveSpeed(), false, chroma, func() {
+			key := "beh:stroll_stop:L"
+			if flipX {
+				key = "beh:stroll_stop:R"
+			}
+			return s.playClipRef(key, abs, false, st.Stop, flipX, chroma, func() {
 				s.SetBehavior("roam_idle")
 			})
 		}
@@ -368,17 +397,17 @@ func (s *Stage) applyBehaviorClip(p *avatar.Pack, media MediaPlayer, beh string,
 		if pk := p.Config.Behaviors.Peek; pk != nil && (pk.Enabled == nil || *pk.Enabled) && len(pk.SideMoods) > 0 {
 			m := pk.SideMoods[s.rng.Intn(len(pk.SideMoods))]
 			abs := filepath.Join(p.RootDir, filepath.FromSlash(m.Src))
-			return media.PlayClip("beh:"+beh, abs, true, m.EffectiveSpeed(), beh == "peek_left", chroma, nil)
+			return s.playClipRef("beh:"+beh, abs, true, &m, beh == "peek_left", chroma, nil)
 		}
 	case "peek_window_top":
 		if pk := p.Config.Behaviors.Peek; pk != nil && (pk.Enabled == nil || *pk.Enabled) && pk.WindowTop != nil && !pk.WindowTop.IsEmpty() {
 			abs := filepath.Join(p.RootDir, filepath.FromSlash(pk.WindowTop.Src))
-			return media.PlayClip("beh:peek_window_top", abs, true, pk.WindowTop.EffectiveSpeed(), false, chroma, nil)
+			return s.playClipRef("beh:peek_window_top", abs, true, pk.WindowTop, false, chroma, nil)
 		}
 	case "peek_bottom":
 		if pk := p.Config.Behaviors.Peek; pk != nil && (pk.Enabled == nil || *pk.Enabled) && pk.Bottom != nil && !pk.Bottom.IsEmpty() {
 			abs := filepath.Join(p.RootDir, filepath.FromSlash(pk.Bottom.Src))
-			return media.PlayClip("beh:peek_bottom", abs, true, pk.Bottom.EffectiveSpeed(), false, chroma, nil)
+			return s.playClipRef("beh:peek_bottom", abs, true, pk.Bottom, false, chroma, nil)
 		}
 	}
 	return false

@@ -353,11 +353,24 @@ func cmdMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 func cmdPack(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: aaf pack <list|activate <id>|validate <dir-or-.aafpack>>")
+		fmt.Fprintln(stderr, "usage: aaf pack <list|activate <id>|validate <dir-or-.aafpack>|build <srcDir> <out.aafpack>>")
 		return 2
 	}
 	sub := strings.ToLower(strings.TrimSpace(args[0]))
 	switch sub {
+	case "build":
+		if len(args) < 3 {
+			fmt.Fprintln(stderr, "usage: aaf pack build <srcDir> <out.aafpack>")
+			return 2
+		}
+		p, sz, err := avatar.BuildPack(args[1], args[2])
+		if err != nil {
+			fmt.Fprintf(stderr, "BUILD FAILED: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "BUILT PACK: %s (%s v%s) -> %s (%.2f MB)\n",
+			p.Config.Meta.Name, p.Config.Meta.ID, p.Config.Meta.Version, args[2], float64(sz)/(1024*1024))
+		return 0
 	case "validate":
 		if len(args) < 2 {
 			fmt.Fprintln(stderr, "usage: aaf pack validate <dir-or-.aafpack>")

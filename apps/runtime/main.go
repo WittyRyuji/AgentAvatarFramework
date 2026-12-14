@@ -243,6 +243,7 @@ func (c *runtimeController) stop() {
 func (c *runtimeController) renderLoop() {
 	var frameBuf []byte
 	var lastW, lastH int
+	nextFrameAt := time.Now()
 	for {
 		cfg := c.stage.Config()
 		c.mu.RLock()
@@ -250,18 +251,33 @@ func (c *runtimeController) renderLoop() {
 		animating := c.warpActive || c.bounceAmp > 0.005 || c.menuOpen || c.inboxOpen || len(c.stage.UnreadSessions()) > 0
 		c.mu.RUnlock()
 
+		beh := c.stage.Behavior()
 		interval := 41 * time.Millisecond // ~24 fps steady
-		if cfg.PowerSaverFPS && !animating {
-			interval = 55 * time.Millisecond // ~18 fps power-saver
-		} else if c.warpActive || c.bounceAmp > 0.005 {
+		if c.warpActive || c.bounceAmp > 0.005 {
 			interval = 16 * time.Millisecond // 60 fps silky motion
+		} else if beh == "stroll" || beh == "stroll_stop" {
+			interval = 22 * time.Millisecond // ~45 fps deadline pacing so 1.45x walk + rewind never drop frames
+		} else if cfg.PowerSaverFPS && !animating {
+			interval = 55 * time.Millisecond // ~18 fps power-saver
 		}
 
-		select {
-		case <-c.stopCh:
-			return
-		case <-c.dirtyCh:
-		case <-time.After(interval):
+		nextFrameAt = nextFrameAt.Add(interval)
+		if wait := time.Until(nextFrameAt); wait > 0 {
+			select {
+			case <-c.stopCh:
+				return
+			case <-c.dirtyCh:
+				nextFrameAt = time.Now()
+			case <-time.After(wait):
+			}
+		} else {
+			// Reset deadline if behind (e.g. system sleep or visibility resume).
+			nextFrameAt = time.Now()
+			select {
+			case <-c.stopCh:
+				return
+			default:
+			}
 		}
 
 		if !vis || c.win == nil || c.win.HWND() == 0 {
@@ -874,11 +890,44 @@ func (c *runtimeController) returnHome(resetCorner bool) {
 	})
 }
 
-func computeWindowTopPlacement(fgRC, wa win.Rect, physW, physH int, relX float64) (int, int, float64) {
-	const (
-		winLedgeFrac = 0.399 // measured solid flat cutoff in green_peek_window_top (0.08 + 0.92 * 0.347)
-		winHeadFrac  = 0.285
-	)
+func defaultAnchors() avatar.AnchorsConfig {
+	return avatar.AnchorsConfig{
+		WindowTopLedge: 0.399,
+		WindowTopHead:  0.285,
+		TaskbarOffset:  0.936,
+		SideInset:      0.070,
+	}
+}
+
+func (c *runtimeController) effectiveAnchors() avatar.AnchorsConfig {
+	a := defaultAnchors()
+	if p := c.stage.Pack(); p != nil {
+		pa := p.Config.Anchors
+		if pa.WindowTopLedge > 0.05 && pa.WindowTopLedge < 0.95 {
+			a.WindowTopLedge = pa.WindowTopLedge
+		}
+		if pa.WindowTopHead > 0.05 && pa.WindowTopHead < 0.90 {
+			a.WindowTopHead = pa.WindowTopHead
+		}
+		if pa.TaskbarOffset > 0.20 && pa.TaskbarOffset <= 1.0 {
+			a.TaskbarOffset = pa.TaskbarOffset
+		}
+		if pa.SideInset > 0.001 && pa.SideInset < 0.40 {
+			a.SideInset = pa.SideInset
+		}
+	}
+	return a
+}
+
+func computeWindowTopPlacement(fgRC, wa win.Rect, physW, physH int, relX float64, anchors avatar.AnchorsConfig) (int, int, float64) {
+	winLedgeFrac := anchors.WindowTopLedge
+	if winLedgeFrac <= 0.05 || winLedgeFrac >= 0.95 {
+		winLedgeFrac = 0.399
+	}
+	winHeadFrac := anchors.WindowTopHead
+	if winHeadFrac <= 0.05 || winHeadFrac >= 0.90 {
+		winHeadFrac = 0.285
+	}
 	if relX < 0.08 {
 		relX = 0.08
 	} else if relX > 0.92 {
@@ -963,13 +1012,47 @@ func (c *runtimeController) startBehavior(beh string) {
 		if !ok {
 			return
 		}
-		targetX := int(wa.Left) + 40 + c.rng.Intn(max(1, int(wa.Right-wa.Left)-physW-80))
-		c.stage.SetBehavior("stroll")
-		curX := float64(rc.Left)
-		dir := 1.0
-		if float64(targetX) < curX {
-			dir = -1.0
+		// Keep walk Y cleanly inside the current monitor's work area.
+		walkY := max(int32(wa.Top), min(int32(wa.Bottom)-int32(physH), rc.Top))
+		if walkY != rc.Top {
+			win.MoveWindowPhysical(c.win.HWND(), rc.Left, walkY)
 		}
+		minX := int(wa.Left) + int(float64(wa.Right-wa.Left)*0.10)
+		maxX := int(wa.Right) - physW - 24
+		if maxX <= minX {
+			return
+		}
+		startX := float64(rc.Left)
+		targetX := minX
+		for tries := 0; tries < 8; tries++ {
+			cand := minX + c.rng.Intn(maxX-minX)
+			targetX = cand
+			d := math.Abs(float64(cand) - startX)
+			if d >= float64(physW)*0.9 && d <= float64(physW)*2.2 {
+				break
+			}
+		}
+		dx := float64(targetX) - startX
+		if math.Abs(dx) < 24 {
+			return
+		}
+		movingRight := dx > 0
+		c.stage.SetBehaviorWithFlip("stroll", movingRight)
+		// Align stroll duration cleanly to an integer number of walk loop cycles so stroll -> stroll_stop
+		// ALWAYS hands off at pose 0 (no mid-stride crossfade ghosting).
+		cycleSec := 3.56 / 1.45
+		if p := c.stage.Pack(); p != nil && p.Config.Behaviors.Stroll != nil && p.Config.Behaviors.Stroll.Walk != nil {
+			w := p.Config.Behaviors.Stroll.Walk
+			if w.LoopEndMS > w.LoopStartMS {
+				cycleSec = float64(w.LoopEndMS-w.LoopStartMS) / 1000.0 / w.EffectiveSpeed()
+			}
+		}
+		speedPxPerSec := math.Max(40.0, float64(physW)*0.255)
+		rawDur := math.Abs(dx) / speedPxPerSec
+		cycles := math.Max(1.0, math.Round(rawDur/cycleSec))
+		duration := time.Duration(cycles * cycleSec * float64(time.Second))
+		startedAt := time.Now()
+		lastX := rc.Left
 		stepTick := time.NewTicker(16 * time.Millisecond)
 		defer stepTick.Stop()
 		for {
@@ -978,14 +1061,31 @@ func (c *runtimeController) startBehavior(beh string) {
 				return
 			case <-ch:
 				return
-			case <-stepTick.C:
-				curX += dir * 2.2
-				if (dir > 0 && curX >= float64(targetX)) || (dir < 0 && curX <= float64(targetX)) {
-					win.MoveWindowPhysical(c.win.HWND(), int32(targetX), rc.Top)
-					c.stage.SetBehavior("stroll_stop")
+			case now := <-stepTick.C:
+				t := float64(now.Sub(startedAt)) / float64(duration)
+				if t >= 1.0 {
+					if lastX != int32(targetX) {
+						win.MoveWindowPhysical(c.win.HWND(), int32(targetX), walkY)
+					}
+					c.stage.SetBehaviorWithFlip("stroll_stop", movingRight)
 					return
 				}
-				win.MoveWindowPhysical(c.win.HWND(), int32(math.Round(curX)), rc.Top)
+				// Smooth 12% ease-in / 12% ease-out horizontal walk curve.
+				var u float64
+				if t < 0.12 {
+					k := t / 0.12
+					u = 0.06 * k * k
+				} else if t > 0.88 {
+					k := (1.0 - t) / 0.12
+					u = 1.0 - 0.06*k*k
+				} else {
+					u = 0.06 + (t-0.12)*(0.88/0.76)
+				}
+				nx := int32(math.Round(startX + dx*u))
+				if nx != lastX {
+					win.MoveWindowPhysical(c.win.HWND(), nx, walkY)
+					lastX = nx
+				}
 			}
 		}
 
@@ -1005,17 +1105,19 @@ func (c *runtimeController) startBehavior(beh string) {
 		var x int
 		var insets win.SafeInsets
 		var clipL, clipR int
+		anchors := c.effectiveAnchors()
+		sideInset := anchors.SideInset
 		if beh == "peek_right" {
-			x = int(mwa.Right) - int(math.Round(float64(physW)*0.930))
-			insets = win.SafeInsets{Right: 0.070}
+			x = int(mwa.Right) - int(math.Round(float64(physW)*(1.0-sideInset)))
+			insets = win.SafeInsets{Right: sideInset}
 			if win.HasAdjacentMonitor(curMon, allMons, "right") {
 				if over := (x + physW) - int(curMon.Bounds.Right); over > 0 {
 					clipR = over
 				}
 			}
 		} else {
-			x = int(mwa.Left) - int(math.Round(float64(physW)*0.070))
-			insets = win.SafeInsets{Left: 0.070}
+			x = int(mwa.Left) - int(math.Round(float64(physW)*sideInset))
+			insets = win.SafeInsets{Left: sideInset}
 			if win.HasAdjacentMonitor(curMon, allMons, "left") {
 				if over := int(curMon.Bounds.Left) - x; over > 0 {
 					clipL = over
@@ -1043,11 +1145,12 @@ func (c *runtimeController) startBehavior(beh string) {
 		if maxX > minX {
 			x = minX + c.rng.Intn(maxX-minX)
 		}
-		y := int(wa.Bottom) - int(math.Round(float64(physH)*0.936))
+		anchors := c.effectiveAnchors()
+		y := int(wa.Bottom) - int(math.Round(float64(physH)*anchors.TaskbarOffset))
 		c.warpTeleport(func() {
 			c.mu.Lock()
 			c.curScale = 1.0
-			c.safeInsets = win.SafeInsets{Bottom: 0.064}
+			c.safeInsets = win.SafeInsets{Bottom: math.Max(0, 1.0-anchors.TaskbarOffset)}
 			c.seamClipLeft = 0
 			c.seamClipRight = 0
 			c.mu.Unlock()
@@ -1065,7 +1168,7 @@ func (c *runtimeController) startBehavior(beh string) {
 		}
 		targetWA := win.GetMonitorForWindow(hwnd).Work
 		relX := 0.62
-		x, y, sc := computeWindowTopPlacement(rc, targetWA, physW, physH, relX)
+		x, y, sc := computeWindowTopPlacement(rc, targetWA, physW, physH, relX, c.effectiveAnchors())
 		ch := make(chan struct{})
 		c.warpTeleport(func() {
 			c.mu.Lock()
@@ -1111,7 +1214,7 @@ func (c *runtimeController) trackPerchWindow(target uintptr, ch chan struct{}) {
 			}
 			physW, physH := c.win.LogicalToPhysical(c.width, c.height)
 			targetWA := win.GetMonitorForWindow(target).Work
-			x, y, sc := computeWindowTopPlacement(rc, targetWA, physW, physH, relX)
+			x, y, sc := computeWindowTopPlacement(rc, targetWA, physW, physH, relX, c.effectiveAnchors())
 			c.mu.Lock()
 			c.curScale = sc
 			c.mu.Unlock()
@@ -1214,6 +1317,22 @@ func main() {
 		OnPackSwap: func(p *avatar.Pack) {
 			ctrl.stage.ApplyPack(p)
 			ctrl.markDirty()
+		},
+		OnPackInstall: func(archivePath string) error {
+			if err := os.MkdirAll(*packsDir, 0o755); err != nil {
+				return err
+			}
+			dst := filepath.Join(*packsDir, filepath.Base(archivePath))
+			absSrc, _ := filepath.Abs(archivePath)
+			absDst, _ := filepath.Abs(dst)
+			if strings.EqualFold(absSrc, absDst) {
+				return nil
+			}
+			raw, err := os.ReadFile(archivePath)
+			if err != nil {
+				return err
+			}
+			return os.WriteFile(dst, raw, 0o644)
 		},
 	})
 
