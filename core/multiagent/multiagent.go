@@ -43,7 +43,7 @@ func DefaultConfig() Config {
 		MinBreathSec:     4.5,
 		MaxBreathSec:     6.5,
 		RimLightStrength: 0.14,
-		TrailLength:      6,
+		TrailLength:      10,
 		Colors: map[schema.State]RGB{
 			schema.StateWorking: {138, 232, 255}, // ice starlight cyan
 			schema.StateDone:    {140, 245, 203}, // celadon mint
@@ -242,11 +242,11 @@ func (e *Engine) ensureTrack(key string, slotIdx int) *wispTrack {
 	_, _ = h.Write([]byte(key))
 	seed := float64(h.Sum32()%10000) / 10000.0
 	tr := &wispTrack{
-		phase:  float64(slotIdx)*1.37 + seed*2*math.Pi,
+		phase:  float64(slotIdx)*2.3999632 + 0.45*seed,
 		speed:  0.28 + 0.16*seed,
 		tilt:   -0.26 + 0.52*seed,
-		rx:     0.58 + 0.24*math.Mod(seed*3.7, 1.0),
-		ry:     0.20 + 0.14*math.Mod(seed*5.3, 1.0),
+		rx:     0.72 + 0.14*math.Mod(seed*3.7, 1.0),
+		ry:     0.22 + 0.12*math.Mod(seed*5.3, 1.0),
 		period: e.cfg.MinBreathSec + (e.cfg.MaxBreathSec-e.cfg.MinBreathSec)*seed,
 	}
 	e.tracks[key] = tr
