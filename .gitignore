@@ -1,0 +1,16 @@
+# Build artifacts & local caches
+/bin/
+/dist/
+*.exe
+*.dll
+*.so
+*.dylib
+*.aafpack
+.tmp/
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

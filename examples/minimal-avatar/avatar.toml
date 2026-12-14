@@ -1,0 +1,31 @@
+# Minimal AAF Avatar Pack Example
+# Proves the 4-state immutable backbone (idle / working / asking / error)
+# with ZERO dialogues, ZERO audio, ZERO hitboxes, and ZERO autonomous behaviors.
+schema_version = "1.0"
+
+[meta]
+id = "example.minimal"
+name = "Minimal Starlight"
+version = "0.1.0"
+author = "AAF"
+license = "MIT"
+
+[renderer]
+type = "static_image"
+
+[states.idle]
+fallback_image = "assets/images/sprite.png"
+
+[states.working]
+fallback_image = "assets/images/sprite.png"
+
+[states.asking]
+fallback_image = "assets/images/sprite.png"
+
+[states.error]
+fallback_image = "assets/images/sprite.png"
+
+[multiagent]
+style = "fairy_glow"
+max_wisps = 6
+rim_light_strength = 0.14
