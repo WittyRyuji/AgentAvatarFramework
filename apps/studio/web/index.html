@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AAF Studio — Agent Avatar Pack Workstation</title>
-  <link rel="stylesheet" href="style.css?v=4" />
+  <link rel="stylesheet" href="style.css?v=9" />
 </head>
 <body>
   <header class="topbar">
@@ -142,6 +142,15 @@
           </div>
           <svg id="overlaySvg" viewBox="0 0 240 430" preserveAspectRatio="none"></svg>
           <div class="guide-badges" id="guideBadges"></div>
+          <div class="canvas-resize-handle canvas-resize-e" data-resize-canvas="e" title="拖动调整画布宽度 (自由比例)"></div>
+          <div class="canvas-resize-handle canvas-resize-s" data-resize-canvas="s" title="拖动调整画布高度 (自由比例)"></div>
+          <div class="canvas-resize-handle canvas-resize-se" data-resize-canvas="se" title="拖动自由调整画布宽高与比例 (按住 Shift 等比)"></div>
+          <div class="canvas-size-badge font-code hidden" id="canvasSizeBadge">240 × 430</div>
+          <div class="sim-bubble hidden" id="simBubble"></div>
+          <div class="video-hud hidden" id="videoHud">
+            <button type="button" class="video-hud-btn" id="btnVideoPlayPause" title="Space"></button>
+            <span class="video-hud-time font-code" id="videoTimeLabel">0.00s</span>
+          </div>
         </div>
       </div>
 
@@ -154,6 +163,7 @@
             <button type="button" class="sim-btn calm-ctl" data-sim="asking">Asking</button>
             <button type="button" class="sim-btn calm-ctl" data-sim="error">Error</button>
             <button type="button" class="sim-btn calm-ctl" data-sim="done">Done</button>
+            <button type="button" class="sim-btn calm-ctl" id="btnSimMultiAgent" data-i18n="sim.multi">多 Agent</button>
           </div>
           <span class="sim-sep"></span>
           <div class="sim-pills sim-desktop-actions">
@@ -239,7 +249,26 @@
     </div>
   </div>
 
+  <!-- Custom State Modal (replaces native window.prompt) -->
+  <div class="modal-mask hidden" id="modalCustomState">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 data-i18n="modal.state.title">新增扩展状态</h3>
+        <button type="button" class="icon-btn calm-ctl" data-close="modalCustomState" aria-label="Close">✕</button>
+      </div>
+      <p class="modal-desc" data-i18n="modal.state.desc">输入扩展状态标识符（仅支持小写英文、数字、下划线或连字符，如 thinking、sleeping）。</p>
+      <label class="field">
+        <span data-i18n="modal.state.key">状态 Key</span>
+        <input type="text" class="font-code" id="customStateKey" placeholder="sleeping" />
+      </label>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost calm-ctl" data-close="modalCustomState" data-i18n="common.cancel">取消</button>
+        <button type="button" class="btn btn-primary" id="btnConfirmCustomState" data-i18n="common.ok">确定</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast-stack" id="toastStack"></div>
-  <script src="app.js?v=4"></script>
+  <script src="app.js?v=9"></script>
 </body>
 </html>

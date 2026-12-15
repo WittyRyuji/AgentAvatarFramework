@@ -1,8 +1,8 @@
-# AAF (Agent Avatar Framework) — Architecture & Engineering Spec v0.3
+# AAF (Agent Avatar Framework) — Architecture & Engineering Spec v0.4
 
 > **定位**：面向任意 AI Agent / ADE（Agent Development Environment）的开源、超轻量级桌面原生伴随角色框架。  
 > **目标仓库**：`D:\Development\AgentAvatarFramework`（简称 `AAF`）  
-> **核心哲学**：**单进程低噪常驻（`< 80 MB` RAM） · 极简 TOML 角色包（`.aafpack`） · 轻量 FastAPI 风格自文档化本地 API · 厂商彻底隔离的 `adapters/` 兼容层 · Runtime 与 Studio 物理分离**。
+> **核心哲学**：**单进程低噪常驻（`< 80 MB` RAM） · 极简 TOML 角色包（`.aafpack`） · 轻量 FastAPI 风格自文档化本地 API · 厂商彻底隔离的 `adapters/` 兼容层 · 零 CGO 纯 Go AAF Studio 工作台**。
 
 ---
 
@@ -39,21 +39,20 @@ AgentAvatarFramework/
 │   └── stub/                       # macOS / Linux 跨平台编译桩
 │
 ├── adapters/                       # [兼容层] 外部 ADE 翻译器与自动接入器（彻底独立于 core/）
-│   ├── registry.go                 # 统一 Adapter 接口与自动探测注册表
-│   ├── antigravity/                # Antigravity 2.0 & Antigravity ACP（GoLand 等）
-│   ├── wittywork/                  # WittyWorkGo 原生 HTTP Reporter 与 0ms 回调契约
-│   ├── claude/                     # Claude Code Hooks（含 PermissionRequest）
-│   ├── codex/                      # Codex CLI / Desktop
-│   └── cursor/                     # Cursor / Windsurf
+│   ├── common/                     # Shared HTTP client, hook runner & lightweight MCP stdio server
+│   ├── antigravity/                # Antigravity 2.0 hooks & window/palette focus jump
+│   ├── codex/                      # Codex CLI / Desktop hooks & notify integration
+│   ├── dsh/                        # DSH hook/MCP integration
+│   └── workbuddy/                  # WorkBuddy hook/MCP integration
 │
 ├── apps/                           # [Layer 4] 独立可执行交付物
 │   ├── runtime/                    # aaf-runtime.exe（常驻原生桌宠运行时）
-│   ├── cli/                        # aaf.exe（hook 转发 / integrate / validate / send）
-│   └── studio/                     # aaf-studio.exe（独立按需启动的 Wails 图形化角色包编辑器）
+│   ├── cli/                        # aaf.exe（status / emit / hook / mcp / pack / install）
+│   └── studio/                     # aaf-studio.exe（纯 Go 零 CGO 内嵌 Web 工作台，Figma 校准 / 实时抠像 / 序列帧 / 多边形热区）
 │
 ├── examples/
 │   └── minimal-avatar/             # 1 张静图 + 1 份 avatar.toml 的 5 分钟最简示例包
-└── scripts/                        # 构建、测试、一键安装器脚本
+└── scripts/                        # build_all.ps1、install.ps1、uninstall.ps1、build_iris_pack.ps1
 ```
 
 ### 依赖边界铁律
@@ -75,9 +74,10 @@ iris-official-1.0.0.aafpack
 ├── dialogues.toml           # [可选] 默认语言台词与语音映射（可扩展 dialogues.en.toml / dialogues.ja.toml）
 ├── preview.png              # [必需] 缩略预览图（Studio 与切换菜单展示）
 └── assets/
-    ├── video/               # H.264 MP4（绿幕或后续支持 Alpha WebM）
-    ├── images/              # 静态锚点图 / 极简静图角色
-    └── audio/               # 16-bit PCM WAV / OGG
+    ├── video/               # H.264 MP4 绿幕片段
+    ├── seq/                 # alpha_sequence 透明 PNG 序列帧子目录（如 assets/seq/idle/0001.png）
+    ├── anchors/             # 静态锚点图 / 透明 PNG 兜底静图（亦兼容 assets/images/）
+    └── audio/               # 16-bit PCM WAV / OGG / MP3
 ```
 
 ### 3.1 `avatar.toml` 示例（单文件覆盖全部技术参数）
@@ -290,5 +290,5 @@ type Adapter interface {
 | :--- | :--- | :--- |
 | **Phase 1：骨架与契约** | 初始化 `D:\Development\AgentAvatarFramework`，落地 `core/schema`、`core/avatar`（TOML 解析/校验/降级）、`core/eventflow`、`core/api`（泛型路由 + `/v1/openapi.json`）、`core/multiagent` | 纯 Go 跨平台单测全绿；`curl` + `/v1/docs` 可直接驱动多会话状态流与 OpenAPI 输出 |
 | **Phase 2：原生运行时迁移** | 将已验证的 Windows 原生引擎去硬编码迁入 `platform/windows` + `core/stage` + `apps/runtime`，落地无轨迹线灵动星火渲染 | `iris.aafpack` 在 `aaf-runtime` 完整复刻当前全部能力，常驻 `< 80 MB`，多 Agent 星火灵动流畅 |
-| **Phase 3：兼容层与多端联调** | 实现 `apps/cli`（`aaf hook` / `aaf integrate` / `aaf validate`）及 Antigravity / Codex / Claude / WittyWorkGo 适配器 | 同机并发跑 Antigravity + GoLand ACP + WittyWorkGo 零裂脑，点击星火/徽章各自精准直跳 |
-| **Phase 4：AAF Studio** | `apps/studio`（独立 Wails 图形化编辑器）：素材拖拽、实时抠像、框选热区、拖动对齐红线、台词语音试听、状态模拟、一键打包 `.aafpack` 与热推预览 | 零代码做出一个全新角色包并热切生效 |
+| **Phase 3：兼容层与多端联调** | 实现 `apps/cli`（`aaf hook / mcp / pack / install / status / emit`）及 Antigravity / Codex / DSH / WorkBuddy 适配器 | 同机并发跑 4 端 ADE 零裂脑，多会话优先级与星火/徽章跳转稳定 |
+| **Phase 4：AAF Studio 与安装包** | `apps/studio`（纯 Go 零 CGO 可视化工作台：素材/序列帧上传、实时绿幕抠像、矩形/多边形热区、Figma 外置校准红线、`中｜EN` 与双主题、多语言 `dialogues.<lang>.toml`、一键导出热推）+ `install.ps1` / CI Release | 零代码生成完整角色包并热激活至 `aaf-runtime`，跨平台 CI 通过 |

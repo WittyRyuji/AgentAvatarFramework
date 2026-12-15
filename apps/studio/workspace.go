@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"mime/multipart"
 	"os"
 	"path/filepath"
 	"sort"
@@ -41,22 +42,24 @@ type InstalledSource struct {
 	IsZip   bool   `json:"isZip"`
 }
 
-// AssetItem represents one media file inside a draft project's assets/ directory.
+// AssetItem represents one media file or PNG sequence folder inside a draft project's assets/ directory.
 type AssetItem struct {
-	Path      string `json:"path"`      // relative forward-slash path, e.g. assets/video/idle.mp4
-	Name      string `json:"name"`      // base filename
-	Kind      string `json:"kind"`      // "video" | "image" | "audio"
-	SizeBytes int64  `json:"sizeBytes"` // file size
+	Path      string   `json:"path"`             // relative forward-slash path, e.g. assets/video/idle.mp4
+	Name      string   `json:"name"`             // display name
+	Kind      string   `json:"kind"`             // "video" | "image" | "audio" | "sequence"
+	SizeBytes int64    `json:"sizeBytes"`        // total file size
+	Frames    []string `json:"frames,omitempty"` // sorted relative frame paths for sequence assets
 }
 
 // ProjectDetail carries the full editable state of a Studio draft project.
 type ProjectDetail struct {
-	ID         string                  `json:"id"`
-	Dir        string                  `json:"dir"`
-	Config     avatar.AvatarConfig     `json:"config"`
-	Dialogues  avatar.DialoguesConfig  `json:"dialogues"`
-	Assets     []AssetItem             `json:"assets"`
-	Validation avatar.ValidationReport `json:"validation"`
+	ID              string                            `json:"id"`
+	Dir             string                            `json:"dir"`
+	Config          avatar.AvatarConfig               `json:"config"`
+	Dialogues       avatar.DialoguesConfig            `json:"dialogues"`
+	LocaleDialogues map[string]avatar.DialoguesConfig `json:"localeDialogues,omitempty"`
+	Assets          []AssetItem                       `json:"assets"`
+	Validation      avatar.ValidationReport           `json:"validation"`
 }
 
 func (w *Workspace) projectsDir() string {
@@ -224,7 +227,7 @@ func (w *Workspace) ImportFromPath(sourcePath, newID string) (*ProjectDetail, er
 	return w.LoadProject(targetID)
 }
 
-// LoadProject loads config, dialogues, asset list, and live validation report for project id.
+// LoadProject loads config, dialogues, locale overrides, asset list, and live validation report for project id.
 func (w *Workspace) LoadProject(id string) (*ProjectDetail, error) {
 	dir, err := w.projectDir(id)
 	if err != nil {
@@ -234,24 +237,29 @@ func (w *Workspace) LoadProject(id string) (*ProjectDetail, error) {
 	if err != nil {
 		return nil, err
 	}
+	locDlgs, _ := avatar.LoadLocaleDialogues(dir)
 	assets := scanProjectAssets(dir)
 	return &ProjectDetail{
-		ID:         sanitizeToken(id),
-		Dir:        dir,
-		Config:     cfg,
-		Dialogues:  dlg,
-		Assets:     assets,
-		Validation: rep,
+		ID:              sanitizeToken(id),
+		Dir:             dir,
+		Config:          cfg,
+		Dialogues:       dlg,
+		LocaleDialogues: locDlgs,
+		Assets:          assets,
+		Validation:      rep,
 	}, nil
 }
 
-// SaveProject saves avatar.toml and dialogues.toml and returns fresh ProjectDetail + ValidationReport.
-func (w *Workspace) SaveProject(id string, cfg avatar.AvatarConfig, dlg avatar.DialoguesConfig) (*ProjectDetail, error) {
+// SaveProject saves avatar.toml, dialogues.toml, and optional dialogues.<lang>.toml overrides.
+func (w *Workspace) SaveProject(id string, cfg avatar.AvatarConfig, dlg avatar.DialoguesConfig, locales map[string]avatar.DialoguesConfig) (*ProjectDetail, error) {
 	dir, err := w.projectDir(id)
 	if err != nil {
 		return nil, err
 	}
 	if err := avatar.SaveDir(dir, cfg, dlg); err != nil {
+		return nil, err
+	}
+	if err := avatar.SaveLocaleDialogues(dir, locales); err != nil {
 		return nil, err
 	}
 	return w.LoadProject(id)
@@ -309,6 +317,63 @@ func (w *Workspace) SaveAsset(id, origFilename string, r io.Reader) (AssetItem, 
 	}, nil
 }
 
+// SaveSequence stores uploaded PNG/JPG frames sequentially under assets/seq/<seqName>/.
+func (w *Workspace) SaveSequence(id, seqName string, headers []*multipart.FileHeader) (AssetItem, error) {
+	dir, err := w.projectDir(id)
+	if err != nil {
+		return AssetItem{}, err
+	}
+	safeSeq := sanitizeFilename(seqName)
+	if safeSeq == "" {
+		safeSeq = fmt.Sprintf("seq_%d", time.Now().Unix()%100000)
+	}
+	targetDir := filepath.Join(dir, "assets", "seq", safeSeq)
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		return AssetItem{}, err
+	}
+	var totalBytes int64
+	var frames []string
+	idx := 0
+	for _, hdr := range headers {
+		ext := strings.ToLower(filepath.Ext(hdr.Filename))
+		if ext != ".png" && ext != ".jpg" && ext != ".jpeg" && ext != ".webp" {
+			continue
+		}
+		src, err := hdr.Open()
+		if err != nil {
+			return AssetItem{}, err
+		}
+		idx++
+		fname := fmt.Sprintf("%04d_%s%s", idx, sanitizeFilename(strings.TrimSuffix(filepath.Base(hdr.Filename), ext)), ext)
+		full := filepath.Join(targetDir, fname)
+		dst, err := os.OpenFile(full, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
+			_ = src.Close()
+			return AssetItem{}, err
+		}
+		n, copyErr := io.Copy(dst, io.LimitReader(src, 32<<20))
+		_ = src.Close()
+		_ = dst.Close()
+		if copyErr != nil {
+			return AssetItem{}, copyErr
+		}
+		totalBytes += n
+		frames = append(frames, filepath.ToSlash(filepath.Join("assets", "seq", safeSeq, fname)))
+	}
+	if len(frames) == 0 {
+		_ = os.RemoveAll(targetDir)
+		return AssetItem{}, fmt.Errorf("no valid PNG/JPG/WebP sequence frames uploaded")
+	}
+	sort.Strings(frames)
+	return AssetItem{
+		Path:      filepath.ToSlash(filepath.Join("assets", "seq", safeSeq)),
+		Name:      fmt.Sprintf("%s (%d frames)", safeSeq, len(frames)),
+		Kind:      "sequence",
+		SizeBytes: totalBytes,
+		Frames:    frames,
+	}, nil
+}
+
 // ResolveFile safely resolves a relative file inside a project directory for HTTP serving.
 func (w *Workspace) ResolveFile(id, rel string) (string, error) {
 	dir, err := w.projectDir(id)
@@ -329,6 +394,47 @@ func (w *Workspace) ResolveFile(id, rel string) (string, error) {
 		return "", fmt.Errorf("file not found")
 	}
 	return absFull, nil
+}
+
+// DeleteAsset removes one uploaded media asset or alpha_sequence directory inside assets/.
+func (w *Workspace) DeleteAsset(id, rel string) error {
+	dir, err := w.projectDir(id)
+	if err != nil {
+		return err
+	}
+	cleaned := filepath.Clean(filepath.FromSlash(strings.TrimPrefix(rel, "/")))
+	if filepath.IsAbs(cleaned) || cleaned == "." || strings.HasPrefix(cleaned, "..") {
+		return fmt.Errorf("invalid asset path")
+	}
+	absDir, _ := filepath.Abs(dir)
+	absFull, _ := filepath.Abs(filepath.Join(absDir, cleaned))
+	assetsRoot, _ := filepath.Abs(filepath.Join(dir, "assets"))
+	if !strings.HasPrefix(strings.ToLower(absFull), strings.ToLower(assetsRoot+string(os.PathSeparator))) {
+		return fmt.Errorf("can only delete files inside assets/")
+	}
+	st, err := os.Stat(absFull)
+	if err != nil {
+		return fmt.Errorf("asset not found")
+	}
+	if st.IsDir() {
+		if strings.HasPrefix(filepath.ToSlash(cleaned), "assets/seq/") {
+			return os.RemoveAll(absFull)
+		}
+		return fmt.Errorf("cannot delete top-level asset folder")
+	}
+	return os.Remove(absFull)
+}
+
+// DeleteProject deletes a Studio draft workspace directory.
+func (w *Workspace) DeleteProject(id string) error {
+	dir, err := w.projectDir(id)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(filepath.Join(dir, "avatar.toml")); err != nil {
+		return fmt.Errorf("project %q not found", id)
+	}
+	return os.RemoveAll(dir)
 }
 
 // ExportPack validates and builds a deterministic .aafpack archive into Studio's exports directory.
@@ -363,9 +469,53 @@ func (w *Workspace) ExportPack(id string) (*avatar.Pack, string, int64, error) {
 
 func scanProjectAssets(dir string) []AssetItem {
 	var out []AssetItem
+	seqRoot := filepath.Join(dir, "assets", "seq")
+	if seqEnts, err := os.ReadDir(seqRoot); err == nil {
+		for _, se := range seqEnts {
+			if !se.IsDir() {
+				continue
+			}
+			seqDir := filepath.Join(seqRoot, se.Name())
+			framesEnts, err := os.ReadDir(seqDir)
+			if err != nil {
+				continue
+			}
+			var frames []string
+			var totalSz int64
+			for _, fe := range framesEnts {
+				if fe.IsDir() {
+					continue
+				}
+				ext := strings.ToLower(filepath.Ext(fe.Name()))
+				if ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" {
+					frames = append(frames, filepath.ToSlash(filepath.Join("assets", "seq", se.Name(), fe.Name())))
+					if info, _ := fe.Info(); info != nil {
+						totalSz += info.Size()
+					}
+				}
+			}
+			if len(frames) > 0 {
+				sort.Strings(frames)
+				out = append(out, AssetItem{
+					Path:      filepath.ToSlash(filepath.Join("assets", "seq", se.Name())),
+					Name:      fmt.Sprintf("%s (%d frames)", se.Name(), len(frames)),
+					Kind:      "sequence",
+					SizeBytes: totalSz,
+					Frames:    frames,
+				})
+			}
+		}
+	}
+
 	assetsRoot := filepath.Join(dir, "assets")
 	_ = filepath.WalkDir(assetsRoot, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if strings.EqualFold(path, seqRoot) {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		ext := strings.ToLower(filepath.Ext(d.Name()))

@@ -165,3 +165,51 @@ func TestExampleMinimalAvatarPackValidates(t *testing.T) {
 		t.Fatalf("unexpected minimal example metadata: %+v", p.Summary())
 	}
 }
+
+func TestLocaleDialoguesAndAlphaSequenceValidation(t *testing.T) {
+	tmp := t.TempDir()
+	seqDir := filepath.Join(tmp, "assets", "seq", "idle")
+	if err := os.MkdirAll(seqDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Minimal 1x1 transparent PNG frame
+	png1x1 := []byte{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+		0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
+		0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+		0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
+		0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+	}
+	_ = os.WriteFile(filepath.Join(seqDir, "0001.png"), png1x1, 0o644)
+	_ = os.WriteFile(filepath.Join(tmp, "avatar.toml"), []byte(`
+schema_version = "1.0"
+[meta]
+id = "seq.test"
+name = "Seq"
+version = "1.0.0"
+[renderer]
+type = "alpha_sequence"
+[states.idle]
+loop = "assets/seq/idle"
+[states.working]
+fallback_image = "assets/seq/idle/0001.png"
+[states.asking]
+fallback_image = "assets/seq/idle/0001.png"
+[states.error]
+fallback_image = "assets/seq/idle/0001.png"
+`), 0o644)
+	_ = os.WriteFile(filepath.Join(tmp, "dialogues.toml"), []byte("lang = \"zh-CN\"\n[[states.done]]\ntext = \"默认完成\"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(tmp, "dialogues.en.toml"), []byte("lang = \"en\"\n[[states.done]]\ntext = \"All done!\"\n"), 0o644)
+
+	p, err := LoadDir(tmp)
+	if err != nil {
+		t.Fatalf("LoadDir failed for alpha_sequence + locale dialogues: %v", err)
+	}
+	if got := p.DialoguesForLocale("en-US").States["done"][0].Text; got != "All done!" {
+		t.Fatalf("expected en-US fallback to dialogues.en.toml, got %q", got)
+	}
+	if got := p.DialoguesForLocale("fr-FR").States["done"][0].Text; got != "默认完成" {
+		t.Fatalf("expected fr-FR fallback to dialogues.toml, got %q", got)
+	}
+}

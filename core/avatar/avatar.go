@@ -98,11 +98,73 @@ type MetaConfig struct {
 	DefaultNames map[string]string `toml:"default_names" json:"defaultNames,omitempty"`
 }
 
-// CanvasConfig defines logical window dimensions and optional size presets.
+// CanvasConfig defines logical window dimensions, optional framing transform, and optional size presets.
 type CanvasConfig struct {
-	Width   int              `toml:"width" json:"width"`
-	Height  int              `toml:"height" json:"height"`
-	Presets map[string][]int `toml:"presets" json:"presets,omitempty"`
+	Width          int              `toml:"width" json:"width"`
+	Height         int              `toml:"height" json:"height"`
+	ContentScale   float64          `toml:"content_scale,omitempty" json:"contentScale,omitempty"`
+	ContentOffsetX float64          `toml:"content_offset_x,omitempty" json:"contentOffsetX,omitempty"`
+	ContentOffsetY float64          `toml:"content_offset_y,omitempty" json:"contentOffsetY,omitempty"`
+	Presets        map[string][]int `toml:"presets" json:"presets,omitempty"`
+}
+
+// NormalizedFraming returns clamped (scale, offsetX, offsetY) framing parameters for WYSIWYG rendering.
+func (c CanvasConfig) NormalizedFraming() (float64, float64, float64) {
+	sc := c.ContentScale
+	if sc <= 0 {
+		sc = 1.0
+	}
+	if sc < 0.35 {
+		sc = 0.35
+	} else if sc > 2.5 {
+		sc = 2.5
+	}
+	ox := c.ContentOffsetX
+	if ox < -0.6 {
+		ox = -0.6
+	} else if ox > 0.6 {
+		ox = 0.6
+	}
+	oy := c.ContentOffsetY
+	if oy < -0.6 {
+		oy = -0.6
+	} else if oy > 0.6 {
+		oy = 0.6
+	}
+	return sc, ox, oy
+}
+
+// PresetSize resolves S/M/L logical window dimensions while honoring the pack's authored aspect ratio.
+func (c CanvasConfig) PresetSize(key string) (int, int) {
+	key = strings.ToLower(strings.TrimSpace(key))
+	if c.Presets != nil {
+		if pair, ok := c.Presets[key]; ok && len(pair) >= 2 && pair[0] >= 120 && pair[1] >= 160 {
+			return pair[0], pair[1]
+		}
+	}
+	bw, bh := c.Width, c.Height
+	if bw <= 0 {
+		bw = 240
+	}
+	if bh <= 0 {
+		bh = 430
+	}
+	mult := 1.0
+	switch key {
+	case "s":
+		mult = 0.79
+	case "l":
+		mult = 1.25
+	}
+	w := int(float64(bw)*mult + 0.5)
+	h := int(float64(bh)*mult + 0.5)
+	if w < 140 {
+		w = 140
+	}
+	if h < 180 {
+		h = 180
+	}
+	return w, h
 }
 
 // RendererConfig selects the visual backend and optional chroma-key tuning.
@@ -172,12 +234,19 @@ type BehaviorsConfig struct {
 	Peek   *PeekBehavior   `toml:"peek" json:"peek,omitempty"`
 }
 
-// AnchorsConfig stores normalized alignment fractions calibrated in AAF Studio.
+// AnchorsConfig stores normalized alignment fractions and optional pixel fine-tuning offsets
+// calibrated in AAF Studio.
+// SideOffsetPx uses a single mirrored magnitude: positive tucks deeper toward the screen edge
+// (+px on right edge, -px on left edge), negative pulls further inward into the screen.
+// WindowTopOffsetPx and TaskbarOffsetPx use standard screen Y (+px moves down, -px moves up).
 type AnchorsConfig struct {
-	WindowTopLedge float64 `toml:"window_top_ledge" json:"windowTopLedge,omitempty"`
-	WindowTopHead  float64 `toml:"window_top_head" json:"windowTopHead,omitempty"`
-	TaskbarOffset  float64 `toml:"taskbar_offset" json:"taskbarOffset,omitempty"`
-	SideInset      float64 `toml:"side_inset" json:"sideInset,omitempty"`
+	WindowTopLedge    float64 `toml:"window_top_ledge" json:"windowTopLedge,omitempty"`
+	WindowTopHead     float64 `toml:"window_top_head" json:"windowTopHead,omitempty"`
+	TaskbarOffset     float64 `toml:"taskbar_offset" json:"taskbarOffset,omitempty"`
+	SideInset         float64 `toml:"side_inset" json:"sideInset,omitempty"`
+	SideOffsetPx      int     `toml:"side_offset_px,omitempty" json:"sideOffsetPx,omitempty"`
+	WindowTopOffsetPx int     `toml:"window_top_offset_px,omitempty" json:"windowTopOffsetPx,omitempty"`
+	TaskbarOffsetPx   int     `toml:"taskbar_offset_px,omitempty" json:"taskbarOffsetPx,omitempty"`
 }
 
 // MultiAgentConfig configures optional orbiting fairy-glow presence around the main avatar.
@@ -236,15 +305,45 @@ type DialoguesConfig struct {
 	SubProbability  float64                    `toml:"sub_probability" json:"subProbability,omitempty"`
 	States          map[string][]DialogueEntry `toml:"states" json:"states,omitempty"`
 	Touch           map[string][]DialogueEntry `toml:"touch" json:"touch,omitempty"`
+	Peek            map[string][]DialogueEntry `toml:"peek" json:"peek,omitempty"`
 	WorkingThoughts []DialogueEntry            `toml:"working_thoughts" json:"workingThoughts,omitempty"`
 }
 
 // Pack is a validated, loaded .aafpack rooted on disk.
 type Pack struct {
-	RootDir   string          `json:"rootDir"`
-	Config    AvatarConfig    `json:"config"`
-	Dialogues DialoguesConfig `json:"dialogues"`
-	HasAudio  bool            `json:"hasAudio"`
+	RootDir         string                     `json:"rootDir"`
+	Config          AvatarConfig               `json:"config"`
+	Dialogues       DialoguesConfig            `json:"dialogues"`
+	LocaleDialogues map[string]DialoguesConfig `json:"localeDialogues,omitempty"`
+	HasAudio        bool                       `json:"hasAudio"`
+}
+
+// DialoguesForLocale resolves the best matching dialogue pack for a requested BCP-47 locale tag
+// (exact match -> primary language tag -> default dialogues.toml), falling back gracefully when omitted.
+func (p *Pack) DialoguesForLocale(locale string) DialoguesConfig {
+	if p == nil {
+		return DialoguesConfig{}
+	}
+	norm := normalizeLocaleTag(locale)
+	if norm != "" && len(p.LocaleDialogues) > 0 {
+		if d, ok := p.LocaleDialogues[norm]; ok {
+			return d
+		}
+		if idx := strings.IndexByte(norm, '-'); idx > 0 {
+			if d, ok := p.LocaleDialogues[norm[:idx]]; ok {
+				return d
+			}
+		}
+	}
+	return p.Dialogues
+}
+
+func normalizeLocaleTag(raw string) string {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	if dot := strings.IndexByte(s, '.'); dot >= 0 {
+		s = s[:dot]
+	}
+	return strings.ReplaceAll(s, "_", "-")
 }
 
 // Summary returns compact metadata exposed by GET /v1/packs and runtime.json.
@@ -324,16 +423,56 @@ func LoadDir(rootDir string) (*Pack, error) {
 			return nil, fmt.Errorf("parse dialogues.toml: %w", err)
 		}
 	}
+	localeDlgs, err := LoadLocaleDialogues(absRoot)
+	if err != nil {
+		return nil, err
+	}
 
 	p := &Pack{
-		RootDir:   absRoot,
-		Config:    cfg,
-		Dialogues: dlg,
+		RootDir:         absRoot,
+		Config:          cfg,
+		Dialogues:       dlg,
+		LocaleDialogues: localeDlgs,
 	}
 	if err := p.Validate(); err != nil {
 		return nil, err
 	}
 	return p, nil
+}
+
+// LoadLocaleDialogues scans optional dialogues.<tag>.toml overrides inside a pack directory.
+func LoadLocaleDialogues(absRoot string) (map[string]DialoguesConfig, error) {
+	entries, err := os.ReadDir(absRoot)
+	if err != nil {
+		return nil, nil
+	}
+	var out map[string]DialoguesConfig
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		lower := strings.ToLower(name)
+		if !strings.HasPrefix(lower, "dialogues.") || !strings.HasSuffix(lower, ".toml") || lower == "dialogues.toml" {
+			continue
+		}
+		tag := normalizeLocaleTag(name[len("dialogues.") : len(name)-len(".toml")])
+		if tag == "" {
+			continue
+		}
+		var d DialoguesConfig
+		if _, err := toml.DecodeFile(filepath.Join(absRoot, name), &d); err != nil {
+			return nil, fmt.Errorf("parse %s: %w", name, err)
+		}
+		if d.Lang == "" {
+			d.Lang = tag
+		}
+		if out == nil {
+			out = make(map[string]DialoguesConfig)
+		}
+		out[tag] = d
+	}
+	return out, nil
 }
 
 func applyDefaults(cfg *AvatarConfig) {
@@ -390,18 +529,19 @@ func (p *Pack) Validate() error {
 		}
 	}
 
-	checkRel := func(field, rel string) {
+	allowSeqDir := strings.EqualFold(p.Config.Renderer.Type, "alpha_sequence")
+	checkRel := func(field, rel string, allowDir bool) {
 		rel = strings.TrimSpace(rel)
 		if rel == "" {
 			return
 		}
-		if _, err := resolvePackAsset(p.RootDir, rel); err != nil {
+		if _, err := resolvePackAssetOptDir(p.RootDir, rel, allowDir); err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", field, err))
 		}
 	}
 	checkClip := func(field string, c *ClipRef) {
 		if c != nil && !c.IsEmpty() {
-			checkRel(field, c.Src)
+			checkRel(field, c.Src, allowSeqDir)
 		}
 	}
 
@@ -414,7 +554,7 @@ func (p *Pack) Validate() error {
 		checkClip(prefix+".exit_to_idle", slot.ExitToIdle)
 		checkClip(prefix+".loop", slot.Loop)
 		checkClip(prefix+".once", slot.Once)
-		checkRel(prefix+".fallback_image", slot.FallbackImage)
+		checkRel(prefix+".fallback_image", slot.FallbackImage, false)
 		for i, v := range slot.Variants {
 			checkClip(fmt.Sprintf("%s.variants[%d]", prefix, i), &v)
 		}
@@ -457,21 +597,30 @@ func (p *Pack) Validate() error {
 		for i, d := range list {
 			if strings.TrimSpace(d.Audio) != "" {
 				hasAudio = true
-				checkRel(fmt.Sprintf("%s[%d].audio", prefix, i), d.Audio)
+				checkRel(fmt.Sprintf("%s[%d].audio", prefix, i), d.Audio, false)
 			}
 			if strings.TrimSpace(d.SubAudio) != "" {
 				hasAudio = true
-				checkRel(fmt.Sprintf("%s[%d].sub_audio", prefix, i), d.SubAudio)
+				checkRel(fmt.Sprintf("%s[%d].sub_audio", prefix, i), d.SubAudio, false)
 			}
 		}
 	}
-	for st, list := range p.Dialogues.States {
-		checkDialogueList("dialogues.states."+st, list)
+	checkDialogueConfig := func(prefix string, dc DialoguesConfig) {
+		for st, list := range dc.States {
+			checkDialogueList(prefix+".states."+st, list)
+		}
+		for zone, list := range dc.Touch {
+			checkDialogueList(prefix+".touch."+zone, list)
+		}
+		for pos, list := range dc.Peek {
+			checkDialogueList(prefix+".peek."+pos, list)
+		}
+		checkDialogueList(prefix+".working_thoughts", dc.WorkingThoughts)
 	}
-	for zone, list := range p.Dialogues.Touch {
-		checkDialogueList("dialogues.touch."+zone, list)
+	checkDialogueConfig("dialogues", p.Dialogues)
+	for lang, dc := range p.LocaleDialogues {
+		checkDialogueConfig("dialogues."+lang, dc)
 	}
-	checkDialogueList("dialogues.working_thoughts", p.Dialogues.WorkingThoughts)
 	p.HasAudio = hasAudio
 
 	if len(errs) > 0 {
@@ -481,6 +630,10 @@ func (p *Pack) Validate() error {
 }
 
 func resolvePackAsset(rootDir, rel string) (string, error) {
+	return resolvePackAssetOptDir(rootDir, rel, false)
+}
+
+func resolvePackAssetOptDir(rootDir, rel string, allowSeqDir bool) (string, error) {
 	cleaned := filepath.Clean(filepath.FromSlash(rel))
 	if filepath.IsAbs(cleaned) || cleaned == "." || strings.HasPrefix(cleaned, "..") {
 		return "", fmt.Errorf("asset path %q escapes pack root", rel)
@@ -495,10 +648,35 @@ func resolvePackAsset(rootDir, rel string) (string, error) {
 		return "", fmt.Errorf("asset path %q escapes pack root", rel)
 	}
 	st, err := os.Stat(absFull)
-	if err != nil || st.IsDir() {
+	if err != nil {
 		return "", fmt.Errorf("missing asset file %q", rel)
 	}
+	if st.IsDir() {
+		if !allowSeqDir {
+			return "", fmt.Errorf("missing asset file %q", rel)
+		}
+		if !hasSequenceFrames(absFull) {
+			return "", fmt.Errorf("alpha_sequence directory %q contains no PNG/JPG frames", rel)
+		}
+	}
 	return absFull, nil
+}
+
+func hasSequenceFrames(dir string) bool {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range ents {
+		if e.IsDir() {
+			continue
+		}
+		switch strings.ToLower(filepath.Ext(e.Name())) {
+		case ".png", ".jpg", ".jpeg", ".webp":
+			return true
+		}
+	}
+	return false
 }
 
 // ExtractPack safely unpacks an .aafpack ZIP archive into cacheRoot/<id>/<version>/ with

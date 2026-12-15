@@ -49,14 +49,22 @@ type runtimeController struct {
 	ghost   bool
 
 	// Window & interactive UI state
-	menuOpen    bool
-	menuX       int
-	menuY       int
-	inboxOpen   bool
-	hoverID     string
+	menuOpen       bool
+	menuX          int
+	menuY          int
+	inboxOpen      bool
+	hoverID        string
+	windowHovered  bool
 	hitRects       []win.UIHitRect
 	volDragging    bool
 	lastNonZeroVol int
+
+	// Proportional corner drag-resize state
+	resizing        bool
+	resizeStartW    int
+	resizeStartH    int
+	resizeStartCurX int32
+	resizeStartCurY int32
 
 	// Pointer drag state
 	ptrDown      bool
@@ -85,9 +93,10 @@ type runtimeController struct {
 
 	strollCancel chan struct{}
 	nextAutoAt   time.Time
-	rng          *mrand.Rand
-	dirtyCh      chan struct{}
-	stopCh       chan struct{}
+	rng         *mrand.Rand
+	dirtyCh     chan struct{}
+	stopCh      chan struct{}
+	settingsWin *win.SettingsWindow
 }
 
 func newRuntimeController(store *avatar.Store, flow *eventflow.Engine, cfg stage.RuntimeConfig, cfgPath string) *runtimeController {
@@ -106,10 +115,17 @@ func newRuntimeController(store *avatar.Store, flow *eventflow.Engine, cfg stage
 		stopCh:     make(chan struct{}),
 		nextAutoAt: time.Now().Add(90 * time.Second),
 	}
-	if c.width < 140 {
+	if active := store.Active(); active != nil {
+		if sz, ok := cfg.PackSizes[strings.TrimSpace(active.Config.Meta.ID)]; ok && sz[0] >= 120 && sz[1] >= 180 {
+			c.width, c.height = sz[0], sz[1]
+		} else if active.Config.Canvas.Width >= 120 && active.Config.Canvas.Height >= 180 && (cfg.Width == 240 && cfg.Height == 430) {
+			c.width, c.height = active.Config.Canvas.Width, active.Config.Canvas.Height
+		}
+	}
+	if c.width < 120 {
 		c.width = 240
 	}
-	if c.height < 220 {
+	if c.height < 180 {
 		c.height = 430
 	}
 
@@ -243,6 +259,8 @@ func (c *runtimeController) stop() {
 func (c *runtimeController) renderLoop() {
 	var frameBuf []byte
 	var lastW, lastH int
+	var lastHeadKey string
+	var smoothedHeadTop float32
 	nextFrameAt := time.Now()
 	for {
 		cfg := c.stage.Config()
@@ -317,6 +335,8 @@ func (c *runtimeController) renderLoop() {
 		}
 		inboxOpen := c.inboxOpen
 		hoverID := c.hoverID
+		hovered := c.windowHovered
+		resizing := c.resizing
 		c.mu.Unlock()
 
 		if physW != lastW || physH != lastH || len(frameBuf) != physW*physH*4 {
@@ -324,34 +344,62 @@ func (c *runtimeController) renderLoop() {
 			lastW, lastH = physW, physH
 		}
 
+		cScale, cOffX, cOffY := float32(1.0), float32(0.0), float32(0.0)
+		if p := c.stage.Pack(); p != nil && !strings.HasPrefix(beh, "peek_") {
+			fs, fx, fy := p.Config.Canvas.NormalizedFraming()
+			cScale, cOffX, cOffY = float32(fs), float32(fx), float32(fy)
+		}
+
 		maScene := c.stage.StepMultiAgent(float64(timeSec))
 		c.video.WithFrames(now, func(snap win.RenderSnapshot) {
 			win.RenderCharacterLayer(frameBuf, physW, physH, snap, win.RenderParams{
-				Scale:      sc,
-				Bounce:     bounce,
-				Warp:       warp,
-				TimeSec:    timeSec,
-				MultiAgent: maScene,
+				Scale:          sc,
+				ContentScale:   cScale,
+				ContentOffsetX: cOffX,
+				ContentOffsetY: cOffY,
+				Bounce:         bounce,
+				Warp:           warp,
+				TimeSec:        timeSec,
+				MultiAgent:     maScene,
 			})
 		})
 		if clipL > 0 || clipR > 0 {
 			win.ClipHorizontalOverhang(frameBuf, physW, physH, clipL, clipR)
 		}
 
+		curBeh := c.stage.Behavior()
+		headKey := c.activePackID() + "|" + curBeh
+		if headKey != lastHeadKey {
+			lastHeadKey = headKey
+			smoothedHeadTop = 0
+		}
+		if warp < 0.01 {
+			if det, ok := win.DetectCharacterHeadTopFrac(frameBuf, physW, physH, curBeh); ok {
+				if smoothedHeadTop == 0 {
+					smoothedHeadTop = det
+				} else if math.Abs(float64(det-smoothedHeadTop)) > 0.025 {
+					smoothedHeadTop += (det - smoothedHeadTop) * 0.25
+				}
+			}
+		}
+
 		hits := win.RenderUIOverlay(frameBuf, win.UIOverlayInput{
-			WinW:       physW,
-			WinH:       physH,
-			DPIScale:   c.win.DPIScale(),
-			SafeInsets: safe,
-			Behavior:   c.stage.Behavior(),
-			State:      c.stage.DisplayState(),
-			CurScale:   float64(sc),
-			Bubble:     c.stage.Bubble(now),
-			Menu:       menu,
-			Unread:     c.stage.UnreadSessions(),
-			InboxOpen:  inboxOpen,
-			TimeSec:    timeSec,
-			HoverID:    hoverID,
+			WinW:        physW,
+			WinH:        physH,
+			DPIScale:    c.win.DPIScale(),
+			SafeInsets:  safe,
+			Behavior:    curBeh,
+			State:       c.stage.DisplayState(),
+			CurScale:    float64(sc),
+			Bubble:      c.stage.Bubble(now),
+			Menu:        menu,
+			Unread:      c.stage.UnreadSessions(),
+			InboxOpen:   inboxOpen,
+			TimeSec:     timeSec,
+			HoverID:     hoverID,
+			Hovered:     hovered,
+			Resizing:    resizing,
+			HeadTopFrac: smoothedHeadTop,
 		})
 
 		c.mu.Lock()
@@ -379,6 +427,7 @@ func (c *runtimeController) autonomyLoop() {
 				continue
 			}
 			c.stage.MaybeTriggerWorkingThought(now)
+			c.stage.MaybeTriggerPeekThought(now)
 
 			// Autonomous stroll/peek ONLY when idle & pack defines optional behaviors.
 			cfg := c.stage.Config()
@@ -388,7 +437,18 @@ func (c *runtimeController) autonomyLoop() {
 			c.mu.Lock()
 			due := now.After(c.nextAutoAt)
 			if due {
-				c.nextAutoAt = now.Add(time.Duration(240+c.rng.Intn(240)) * time.Second)
+				var minSec, spanSec int
+				switch cfg.IdleFrequency {
+				case "quiet":
+					minSec, spanSec = 360, 240
+				case "normal":
+					minSec, spanSec = 95, 85
+				case "lively":
+					minSec, spanSec = 45, 45
+				default: // relaxed
+					minSec, spanSec = 180, 180
+				}
+				c.nextAutoAt = now.Add(time.Duration(minSec+c.rng.Intn(spanSec)) * time.Second)
 			}
 			c.mu.Unlock()
 			if !due {
@@ -429,12 +489,127 @@ func (c *runtimeController) hitTestUI(x, y int) (win.UIHitRect, bool) {
 	return win.UIHitRect{}, false
 }
 
+func (c *runtimeController) packAspect() float64 {
+	if p := c.stage.Pack(); p != nil && p.Config.Canvas.Width > 0 && p.Config.Canvas.Height > 0 {
+		return float64(p.Config.Canvas.Width) / float64(p.Config.Canvas.Height)
+	}
+	return 240.0 / 430.0
+}
+
+func (c *runtimeController) activePackID() string {
+	if p := c.stage.Pack(); p != nil {
+		return strings.TrimSpace(p.Config.Meta.ID)
+	}
+	return ""
+}
+
+func (c *runtimeController) persistPackSize(w, h int) {
+	packID := c.activePackID()
+	c.stage.UpdateConfig(func(cfg *stage.RuntimeConfig) {
+		cfg.Width = w
+		cfg.Height = h
+		if packID != "" {
+			if cfg.PackSizes == nil {
+				cfg.PackSizes = make(map[string][2]int)
+			}
+			cfg.PackSizes[packID] = [2]int{w, h}
+		}
+	})
+}
+
+func (c *runtimeController) applyProportionalHeight(newH int, anchorBottom, persist bool) {
+	aspect := c.packAspect()
+	if newH < 180 {
+		newH = 180
+	} else if newH > 960 {
+		newH = 960
+	}
+	newW := int(math.Round(float64(newH) * aspect))
+	if newW < 120 {
+		newW = 120
+		newH = int(math.Round(float64(newW) / aspect))
+	} else if newW > 960 {
+		newW = 960
+		newH = int(math.Round(float64(newW) / aspect))
+	}
+
+	c.mu.Lock()
+	oldW, oldH := c.width, c.height
+	c.width, c.height = newW, newH
+	c.mu.Unlock()
+
+	beh := c.stage.Behavior()
+	if c.win != nil && c.win.HWND() != 0 && (oldW != newW || oldH != newH) {
+		if strings.HasPrefix(beh, "peek_") {
+			c.repositionActivePeek()
+		} else if anchorBottom {
+			if rc, ok := win.GetWindowRect(c.win.HWND()); ok {
+				oldPW, oldPH := c.win.LogicalToPhysical(oldW, oldH)
+				newPW, newPH := c.win.LogicalToPhysical(newW, newH)
+				nx := rc.Left + int32((oldPW-newPW)/2)
+				ny := rc.Top + int32(oldPH-newPH)
+				win.MoveWindowPhysical(c.win.HWND(), nx, ny)
+			}
+		}
+	}
+	if persist {
+		c.persistPackSize(newW, newH)
+	}
+	c.markDirty()
+}
+
+func (c *runtimeController) syncSizeToActivePack() {
+	cfg := c.stage.Config()
+	packID := c.activePackID()
+	targetH := 0
+	if packID != "" && cfg.PackSizes != nil {
+		if sz, ok := cfg.PackSizes[packID]; ok && sz[1] >= 180 && sz[1] <= 960 {
+			targetH = sz[1]
+		}
+	}
+	if targetH <= 0 {
+		if p := c.stage.Pack(); p != nil && p.Config.Canvas.Height > 0 {
+			targetH = p.Config.Canvas.Height
+		}
+	}
+	if targetH <= 0 {
+		c.mu.RLock()
+		targetH = c.height
+		c.mu.RUnlock()
+	}
+	if targetH <= 0 {
+		targetH = 430
+	}
+	c.applyProportionalHeight(targetH, true, false)
+	c.mu.RLock()
+	lw, lh := c.width, c.height
+	c.mu.RUnlock()
+	c.stage.UpdateConfig(func(cfg *stage.RuntimeConfig) {
+		cfg.Width = lw
+		cfg.Height = lh
+	})
+}
+
 func (c *runtimeController) onMouseDown(x, y int) {
 	if hr, ok := c.hitTestUI(x, y); ok && hr.Kind == "menu_vol_slider" {
 		c.mu.Lock()
 		c.volDragging = true
 		c.mu.Unlock()
 		c.applyVolumeAtX(hr, x)
+		return
+	}
+	if hr, ok := c.hitTestUI(x, y); ok && hr.Kind == "resize_grip" {
+		cx, cy, _ := win.GetCursorPos()
+		c.mu.Lock()
+		c.resizing = true
+		c.resizeStartW = c.width
+		c.resizeStartH = c.height
+		c.resizeStartCurX = cx
+		c.resizeStartCurY = cy
+		c.menuOpen = false
+		c.inboxOpen = false
+		c.mu.Unlock()
+		c.markDirty()
 		return
 	}
 	if _, ok := c.hitTestUI(x, y); ok {
@@ -462,6 +637,7 @@ func (c *runtimeController) onMouseDown(x, y int) {
 func (c *runtimeController) onMouseMove(x, y int) {
 	c.mu.RLock()
 	volDrag := c.volDragging
+	resizing := c.resizing
 	ptrDown := c.ptrDown
 	c.mu.RUnlock()
 
@@ -480,6 +656,29 @@ func (c *runtimeController) onMouseMove(x, y int) {
 		if found {
 			c.applyVolumeAtX(slider, x)
 		}
+		return
+	}
+
+	if resizing {
+		cx, cy, _ := win.GetCursorPos()
+		dpi := 1.0
+		if c.win != nil && c.win.DPIScale() > 0 {
+			dpi = c.win.DPIScale()
+		}
+		c.mu.RLock()
+		startW, startH := c.resizeStartW, c.resizeStartH
+		scx, scy := c.resizeStartCurX, c.resizeStartCurY
+		c.mu.RUnlock()
+		dx := float64(cx-scx) / dpi
+		dy := float64(cy-scy) / dpi
+		aspect := c.packAspect()
+		// Project diagonal drag cleanly onto aspect vector for smooth proportional scaling.
+		deltaH := dy
+		if math.Abs(dx/math.Max(0.2, aspect)) > math.Abs(dy) {
+			deltaH = dx / math.Max(0.2, aspect)
+		}
+		_ = startW
+		c.applyProportionalHeight(startH+int(math.Round(deltaH)), false, false)
 		return
 	}
 
@@ -525,11 +724,50 @@ func (c *runtimeController) onMouseMove(x, y int) {
 		newHover = hr.ID
 	}
 	c.mu.Lock()
-	changed := c.hoverID != newHover
+	changed := c.hoverID != newHover || !c.windowHovered
 	c.hoverID = newHover
+	c.windowHovered = true
 	c.mu.Unlock()
 	if changed {
 		c.markDirty()
+	}
+}
+
+func (c *runtimeController) onMouseWheel(delta int, _ bool) {
+	if delta == 0 {
+		return
+	}
+	c.mu.RLock()
+	uiBlocking := c.menuOpen || c.inboxOpen
+	curH := c.height
+	c.mu.RUnlock()
+	if uiBlocking {
+		return
+	}
+	beh := c.stage.Behavior()
+	if beh == "stroll" || beh == "stroll_stop" {
+		return
+	}
+	notches := float64(delta) / 120.0
+	if notches > 3 {
+		notches = 3
+	} else if notches < -3 {
+		notches = -3
+	}
+	factor := math.Pow(1.06, notches)
+	nextH := int(math.Round(float64(curH) * factor))
+	if nextH == curH {
+		if delta > 0 {
+			nextH += 4
+		} else {
+			nextH -= 4
+		}
+	}
+	c.applyProportionalHeight(nextH, true, true)
+	if beh == "home" {
+		if rc, ok := win.GetWindowRect(c.win.HWND()); ok {
+			c.stage.RememberWorkstation(int(rc.Left), int(rc.Top))
+		}
 	}
 }
 
@@ -538,6 +776,17 @@ func (c *runtimeController) onMouseUp(x, y int) {
 	if c.volDragging {
 		c.volDragging = false
 		c.mu.Unlock()
+		return
+	}
+	if c.resizing {
+		c.resizing = false
+		curW, curH := c.width, c.height
+		c.mu.Unlock()
+		c.persistPackSize(curW, curH)
+		if rc, ok := win.GetWindowRect(c.win.HWND()); ok && c.stage.Behavior() == "home" {
+			c.stage.RememberWorkstation(int(rc.Left), int(rc.Top))
+		}
+		c.markDirty()
 		return
 	}
 	wasDragging := c.ptrDragging
@@ -608,16 +857,24 @@ func (c *runtimeController) onMouseUp(x, y int) {
 
 func (c *runtimeController) onCaptureLost() {
 	c.mu.Lock()
+	wasResizing := c.resizing
+	curW, curH := c.width, c.height
 	c.ptrDown = false
 	c.ptrDragging = false
 	c.volDragging = false
+	c.resizing = false
 	c.mu.Unlock()
+	if wasResizing {
+		c.persistPackSize(curW, curH)
+		c.markDirty()
+	}
 }
 
 func (c *runtimeController) onMouseLeave() {
 	c.mu.Lock()
-	changed := c.hoverID != ""
+	changed := c.hoverID != "" || c.windowHovered
 	c.hoverID = ""
+	c.windowHovered = false
 	c.mu.Unlock()
 	if changed {
 		c.markDirty()
@@ -766,26 +1023,31 @@ func (c *runtimeController) executeAction(action, value string) {
 		c.win.SetGhostMode(g)
 	case "size":
 		lw, lh := 240, 430
-		switch value {
-		case "s":
-			lw, lh = 190, 340
-		case "l":
-			lw, lh = 300, 535
+		if p := c.stage.Pack(); p != nil {
+			lw, lh = p.Config.Canvas.PresetSize(value)
+		} else {
+			switch value {
+			case "s":
+				lw, lh = 190, 340
+			case "l":
+				lw, lh = 300, 535
+			}
 		}
 		c.mu.Lock()
 		c.width, c.height = lw, lh
 		c.mu.Unlock()
-		c.stage.UpdateConfig(func(cfg *stage.RuntimeConfig) {
-			cfg.Width = lw
-			cfg.Height = lh
-		})
+		c.persistPackSize(lw, lh)
+		c.repositionActivePeek()
 		c.markDirty()
 	case "behavior":
 		go c.startBehavior(value)
 	case "activate_pack":
 		if p, err := c.store.Activate(value); err == nil {
 			c.stage.ApplyPack(p)
+			c.syncSizeToActivePack()
+			c.repositionActivePeek()
 			c.markDirty()
+			c.refreshSettingsUI()
 		}
 	case "cycle_pack":
 		packs := c.store.List()
@@ -803,6 +1065,10 @@ func (c *runtimeController) executeAction(action, value string) {
 			}
 			if p, err := c.store.Activate(packs[nextIdx].ID); err == nil {
 				c.stage.ApplyPack(p)
+				c.syncSizeToActivePack()
+				c.repositionActivePeek()
+				c.markDirty()
+				c.refreshSettingsUI()
 			}
 		}
 	case "preview_state":
@@ -812,6 +1078,12 @@ func (c *runtimeController) executeAction(action, value string) {
 			State:     schema.NormalizeState(value),
 			Title:     "状态预览",
 		})
+	case "open_settings":
+		if c.win != nil && c.settingsWin != nil {
+			c.win.RunOnUI(func() {
+				c.settingsWin.OpenOrFocus(c.win.HWND())
+			})
+		}
 	case "quit":
 		c.win.Quit()
 	}
@@ -888,6 +1160,7 @@ func (c *runtimeController) returnHome(resetCorner bool) {
 		win.MoveWindowPhysical(c.win.HWND(), int32(hx), int32(hy))
 		c.stage.SetBehavior("home")
 	})
+	c.refreshSettingsUI()
 }
 
 func defaultAnchors() avatar.AnchorsConfig {
@@ -915,11 +1188,67 @@ func (c *runtimeController) effectiveAnchors() avatar.AnchorsConfig {
 		if pa.SideInset > 0.001 && pa.SideInset < 0.40 {
 			a.SideInset = pa.SideInset
 		}
+		a.SideOffsetPx = stage.ClampPeekOffsetPx(pa.SideOffsetPx)
+		a.WindowTopOffsetPx = stage.ClampPeekOffsetPx(pa.WindowTopOffsetPx)
+		a.TaskbarOffsetPx = stage.ClampPeekOffsetPx(pa.TaskbarOffsetPx)
 	}
 	return a
 }
 
-func computeWindowTopPlacement(fgRC, wa win.Rect, physW, physH int, relX float64, anchors avatar.AnchorsConfig) (int, int, float64) {
+// computeSidePeekPlacement computes horizontal X, bubble safe-inset fraction, and multi-monitor
+// seam clipping for peek_right / peek_left.
+// The combined pixel offset (pack + user) is automatically mirrored across left and right edges:
+// positive values tuck deeper toward the screen edge (right: +px, left: -px); negative values pull inward.
+func computeSidePeekPlacement(beh string, monBounds, monWork win.Rect, hasAdjLeft, hasAdjRight bool, physW int, dpi float64, anchors avatar.AnchorsConfig, userSideOffPx int) (int, win.SafeInsets, int, int) {
+	if dpi <= 0 {
+		dpi = 1.0
+	}
+	sideInset := anchors.SideInset
+	effSidePx := stage.ClampPeekOffsetPx(anchors.SideOffsetPx + userSideOffPx)
+	sideOffPhys := int(math.Round(float64(effSidePx) * dpi))
+	effInsetFrac := (float64(physW)*sideInset + float64(sideOffPhys)) / float64(max(1, physW))
+	if effInsetFrac < 0 {
+		effInsetFrac = 0
+	} else if effInsetFrac > 0.48 {
+		effInsetFrac = 0.48
+	}
+
+	var x, clipL, clipR int
+	var insets win.SafeInsets
+	if beh == "peek_right" {
+		x = int(monWork.Right) - int(math.Round(float64(physW)*(1.0-sideInset))) + sideOffPhys
+		insets = win.SafeInsets{Right: effInsetFrac}
+		if hasAdjRight {
+			if over := (x + physW) - int(monBounds.Right); over > 0 {
+				clipR = over
+			}
+		}
+	} else {
+		x = int(monWork.Left) - int(math.Round(float64(physW)*sideInset)) - sideOffPhys
+		insets = win.SafeInsets{Left: effInsetFrac}
+		if hasAdjLeft {
+			if over := int(monBounds.Left) - x; over > 0 {
+				clipL = over
+			}
+		}
+	}
+	return x, insets, clipL, clipR
+}
+
+// computeTaskbarPeekY computes the physical top-Y for peek_bottom (+px moves down onto taskbar, -px moves up).
+func computeTaskbarPeekY(wa win.Rect, physH int, dpi float64, anchors avatar.AnchorsConfig, userTaskbarOffPx int) int {
+	if dpi <= 0 {
+		dpi = 1.0
+	}
+	effTaskbarPx := stage.ClampPeekOffsetPx(anchors.TaskbarOffsetPx + userTaskbarOffPx)
+	offPhys := int(math.Round(float64(effTaskbarPx) * dpi))
+	return int(wa.Bottom) - int(math.Round(float64(physH)*anchors.TaskbarOffset)) + offPhys
+}
+
+func computeWindowTopPlacement(fgRC, wa win.Rect, physW, physH int, relX, dpi float64, anchors avatar.AnchorsConfig, userTopOffPx int) (int, int, float64) {
+	if dpi <= 0 {
+		dpi = 1.0
+	}
 	winLedgeFrac := anchors.WindowTopLedge
 	if winLedgeFrac <= 0.05 || winLedgeFrac >= 0.95 {
 		winLedgeFrac = 0.399
@@ -959,6 +1288,16 @@ func computeWindowTopPlacement(fgRC, wa win.Rect, physW, physH int, relX float64
 	minTop := int(wa.Top) - int(math.Round(float64(physH)*(winLedgeFrac-winHeadFrac*scale)))
 	if targetY < minTop {
 		targetY = minTop
+	}
+	effTopPx := stage.ClampPeekOffsetPx(anchors.WindowTopOffsetPx + userTopOffPx)
+	targetY += int(math.Round(float64(effTopPx) * dpi))
+	// Keep avatar reachable on screen even if an extreme offset is configured.
+	hardMinY := int(wa.Top) - physH/2
+	hardMaxY := int(wa.Bottom) - physH/4
+	if targetY < hardMinY {
+		targetY = hardMinY
+	} else if hardMaxY > hardMinY && targetY > hardMaxY {
+		targetY = hardMaxY
 	}
 	return targetX, targetY, scale
 }
@@ -1102,28 +1441,19 @@ func (c *runtimeController) startBehavior(beh string) {
 		if maxY > minY {
 			y = minY + c.rng.Intn(maxY-minY)
 		}
-		var x int
-		var insets win.SafeInsets
-		var clipL, clipR int
 		anchors := c.effectiveAnchors()
-		sideInset := anchors.SideInset
-		if beh == "peek_right" {
-			x = int(mwa.Right) - int(math.Round(float64(physW)*(1.0-sideInset)))
-			insets = win.SafeInsets{Right: sideInset}
-			if win.HasAdjacentMonitor(curMon, allMons, "right") {
-				if over := (x + physW) - int(curMon.Bounds.Right); over > 0 {
-					clipR = over
-				}
-			}
-		} else {
-			x = int(mwa.Left) - int(math.Round(float64(physW)*sideInset))
-			insets = win.SafeInsets{Left: sideInset}
-			if win.HasAdjacentMonitor(curMon, allMons, "left") {
-				if over := int(curMon.Bounds.Left) - x; over > 0 {
-					clipL = over
-				}
-			}
-		}
+		cfg := c.stage.Config()
+		x, insets, clipL, clipR := computeSidePeekPlacement(
+			beh,
+			curMon.Bounds,
+			mwa,
+			win.HasAdjacentMonitor(curMon, allMons, "left"),
+			win.HasAdjacentMonitor(curMon, allMons, "right"),
+			physW,
+			c.win.DPIScale(),
+			anchors,
+			cfg.PeekSideOffsetPx,
+		)
 		c.warpTeleport(func() {
 			c.mu.Lock()
 			c.curScale = 1.0
@@ -1146,7 +1476,8 @@ func (c *runtimeController) startBehavior(beh string) {
 			x = minX + c.rng.Intn(maxX-minX)
 		}
 		anchors := c.effectiveAnchors()
-		y := int(wa.Bottom) - int(math.Round(float64(physH)*anchors.TaskbarOffset))
+		cfg := c.stage.Config()
+		y := computeTaskbarPeekY(wa, physH, c.win.DPIScale(), anchors, cfg.PeekTaskbarOffsetPx)
 		c.warpTeleport(func() {
 			c.mu.Lock()
 			c.curScale = 1.0
@@ -1168,7 +1499,8 @@ func (c *runtimeController) startBehavior(beh string) {
 		}
 		targetWA := win.GetMonitorForWindow(hwnd).Work
 		relX := 0.62
-		x, y, sc := computeWindowTopPlacement(rc, targetWA, physW, physH, relX, c.effectiveAnchors())
+		cfg := c.stage.Config()
+		x, y, sc := computeWindowTopPlacement(rc, targetWA, physW, physH, relX, c.win.DPIScale(), c.effectiveAnchors(), cfg.PeekWindowTopOffsetPx)
 		ch := make(chan struct{})
 		c.warpTeleport(func() {
 			c.mu.Lock()
@@ -1185,6 +1517,235 @@ func (c *runtimeController) startBehavior(beh string) {
 		})
 		go c.trackPerchWindow(hwnd, ch)
 	}
+	c.refreshSettingsUI()
+}
+
+// repositionActivePeek updates the desktop window in place without warp-teleporting
+// whenever peek pixel offsets or pack anchors change while a peek posture is active.
+func (c *runtimeController) repositionActivePeek() {
+	if c.win == nil || c.win.HWND() == 0 {
+		return
+	}
+	beh := c.stage.Behavior()
+	if !strings.HasPrefix(beh, "peek_") {
+		return
+	}
+	rc, ok := win.GetWindowRect(c.win.HWND())
+	if !ok {
+		return
+	}
+	curMon := win.GetMonitorForWindow(c.win.HWND())
+	allMons := win.GetAllMonitors()
+	c.mu.RLock()
+	lw, lh := c.width, c.height
+	perchHWND := c.perchHWND
+	relX := c.perchRelX
+	c.mu.RUnlock()
+	physW, physH := c.win.LogicalToPhysical(lw, lh)
+	dpi := c.win.DPIScale()
+	anchors := c.effectiveAnchors()
+	cfg := c.stage.Config()
+
+	switch beh {
+	case "peek_right", "peek_left":
+		x, insets, clipL, clipR := computeSidePeekPlacement(
+			beh,
+			curMon.Bounds,
+			curMon.Work,
+			win.HasAdjacentMonitor(curMon, allMons, "left"),
+			win.HasAdjacentMonitor(curMon, allMons, "right"),
+			physW,
+			dpi,
+			anchors,
+			cfg.PeekSideOffsetPx,
+		)
+		c.mu.Lock()
+		c.safeInsets = insets
+		c.seamClipLeft = clipL
+		c.seamClipRight = clipR
+		c.mu.Unlock()
+		win.MoveWindowPhysical(c.win.HWND(), int32(x), rc.Top)
+		c.markDirty()
+
+	case "peek_bottom":
+		y := computeTaskbarPeekY(curMon.Work, physH, dpi, anchors, cfg.PeekTaskbarOffsetPx)
+		c.mu.Lock()
+		c.safeInsets = win.SafeInsets{Bottom: math.Max(0, 1.0-anchors.TaskbarOffset)}
+		c.mu.Unlock()
+		win.MoveWindowPhysical(c.win.HWND(), rc.Left, int32(y))
+		c.markDirty()
+
+	case "peek_window_top":
+		if perchHWND == 0 {
+			return
+		}
+		if fgRC, ok := win.GetVisibleWindowRect(perchHWND); ok {
+			targetWA := win.GetMonitorForWindow(perchHWND).Work
+			x, y, sc := computeWindowTopPlacement(fgRC, targetWA, physW, physH, relX, dpi, anchors, cfg.PeekWindowTopOffsetPx)
+			c.mu.Lock()
+			c.curScale = sc
+			c.mu.Unlock()
+			win.MoveWindowPhysical(c.win.HWND(), int32(x), int32(y))
+			c.markDirty()
+		}
+	}
+}
+
+func (c *runtimeController) runtimeConfigSnapshot() api.RuntimeConfigResponse {
+	cfg := c.stage.Config()
+	anchors := c.effectiveAnchors()
+	c.mu.RLock()
+	curW, curH := c.width, c.height
+	c.mu.RUnlock()
+	var activeRef *schema.ActivePackRef
+	if p := c.stage.Pack(); p != nil {
+		activeRef = &schema.ActivePackRef{
+			ID:      p.Config.Meta.ID,
+			Name:    p.Config.Meta.Name,
+			Version: p.Config.Meta.Version,
+		}
+	}
+	return api.RuntimeConfigResponse{
+		Width:                    curW,
+		Height:                   curH,
+		AudioVolume:              cfg.AudioVolume,
+		StrollEnabled:            cfg.StrollEnabled,
+		Pinned:                   cfg.Pinned,
+		IdleFrequency:            cfg.IdleFrequency,
+		SelfName:                 cfg.SelfName,
+		UserName:                 cfg.UserName,
+		PowerSaverFPS:            cfg.PowerSaverFPS,
+		Behavior:                 c.stage.Behavior(),
+		ActivePack:               activeRef,
+		PeekSideOffsetPx:         cfg.PeekSideOffsetPx,
+		PeekWindowTopOffsetPx:    cfg.PeekWindowTopOffsetPx,
+		PeekTaskbarOffsetPx:      cfg.PeekTaskbarOffsetPx,
+		PackAnchors:              anchors,
+		EffectiveSideOffsetPx:    stage.ClampPeekOffsetPx(anchors.SideOffsetPx + cfg.PeekSideOffsetPx),
+		EffectiveWindowTopOffPx:  stage.ClampPeekOffsetPx(anchors.WindowTopOffsetPx + cfg.PeekWindowTopOffsetPx),
+		EffectiveTaskbarOffsetPx: stage.ClampPeekOffsetPx(anchors.TaskbarOffsetPx + cfg.PeekTaskbarOffsetPx),
+	}
+}
+
+func (c *runtimeController) updateRuntimeConfig(req api.UpdateConfigRequest) (api.RuntimeConfigResponse, error) {
+	var (
+		pinnedChanged bool
+		pinnedVal     bool
+		stopAudio     bool
+		peekChanged   bool
+	)
+	c.stage.UpdateConfig(func(cfg *stage.RuntimeConfig) {
+		if req.AudioVolume != nil {
+			v := max(0, min(100, *req.AudioVolume))
+			cfg.AudioVolume = v
+			if v == 0 {
+				stopAudio = true
+			} else {
+				c.mu.Lock()
+				c.lastNonZeroVol = v
+				c.mu.Unlock()
+			}
+		}
+		if req.StrollEnabled != nil {
+			cfg.StrollEnabled = *req.StrollEnabled
+		}
+		if req.Pinned != nil && cfg.Pinned != *req.Pinned {
+			cfg.Pinned = *req.Pinned
+			pinnedChanged = true
+			pinnedVal = cfg.Pinned
+		}
+		if req.IdleFrequency != nil {
+			f := strings.ToLower(strings.TrimSpace(*req.IdleFrequency))
+			if f == "quiet" || f == "relaxed" || f == "normal" || f == "lively" {
+				cfg.IdleFrequency = f
+			}
+		}
+		if req.SelfName != nil {
+			cfg.SelfName = strings.TrimSpace(*req.SelfName)
+		}
+		if req.UserName != nil {
+			cfg.UserName = strings.TrimSpace(*req.UserName)
+		}
+		if req.PowerSaverFPS != nil {
+			cfg.PowerSaverFPS = *req.PowerSaverFPS
+		}
+		if req.PeekSideOffsetPx != nil {
+			cfg.PeekSideOffsetPx = stage.ClampPeekOffsetPx(*req.PeekSideOffsetPx)
+			peekChanged = true
+		}
+		if req.PeekWindowTopOffsetPx != nil {
+			cfg.PeekWindowTopOffsetPx = stage.ClampPeekOffsetPx(*req.PeekWindowTopOffsetPx)
+			peekChanged = true
+		}
+		if req.PeekTaskbarOffsetPx != nil {
+			cfg.PeekTaskbarOffsetPx = stage.ClampPeekOffsetPx(*req.PeekTaskbarOffsetPx)
+			peekChanged = true
+		}
+	})
+	if stopAudio {
+		c.audio.Stop()
+	}
+	if pinnedChanged && c.win != nil {
+		c.win.SetAlwaysOnTop(pinnedVal)
+	}
+	if peekChanged {
+		c.repositionActivePeek()
+	}
+	c.markDirty()
+	c.refreshSettingsUI()
+	return c.runtimeConfigSnapshot(), nil
+}
+
+func (c *runtimeController) refreshSettingsUI() {
+	if c.win == nil || c.settingsWin == nil {
+		return
+	}
+	c.win.RunOnUI(func() {
+		c.settingsWin.Refresh()
+	})
+}
+
+func (c *runtimeController) settingsSnapshot() win.SettingsSnapshot {
+	snap := c.runtimeConfigSnapshot()
+	rawPacks := c.store.List()
+	packs := make([]win.SettingsPackItem, 0, len(rawPacks))
+	for _, p := range rawPacks {
+		packs = append(packs, win.SettingsPackItem{ID: p.ID, Name: p.Name, Version: p.Version})
+	}
+	activeID, activeName := "", ""
+	if snap.ActivePack != nil {
+		activeID = snap.ActivePack.ID
+		activeName = snap.ActivePack.Name
+	}
+	return win.SettingsSnapshot{
+		ActivePackID:             activeID,
+		ActivePackName:           activeName,
+		Packs:                    packs,
+		Behavior:                 snap.Behavior,
+		AudioVolume:              snap.AudioVolume,
+		StrollEnabled:            snap.StrollEnabled,
+		Pinned:                   snap.Pinned,
+		PowerSaverFPS:            snap.PowerSaverFPS,
+		IdleFrequency:            snap.IdleFrequency,
+		PeekSideOffsetPx:         snap.PeekSideOffsetPx,
+		PeekWindowTopOffsetPx:    snap.PeekWindowTopOffsetPx,
+		PeekTaskbarOffsetPx:      snap.PeekTaskbarOffsetPx,
+		EffectiveSideOffsetPx:    snap.EffectiveSideOffsetPx,
+		EffectiveWindowTopOffPx:  snap.EffectiveWindowTopOffPx,
+		EffectiveTaskbarOffsetPx: snap.EffectiveTaskbarOffsetPx,
+	}
+}
+
+func (c *runtimeController) triggerBehavior(beh string) error {
+	if beh == "home" {
+		go c.returnHome(false)
+		return nil
+	}
+	if c.stage.DisplayState() != schema.StateIdle {
+		return fmt.Errorf("avatar is currently busy (%s); return to idle first", c.stage.DisplayState())
+	}
+	go c.startBehavior(beh)
+	return nil
 }
 
 func (c *runtimeController) trackPerchWindow(target uintptr, ch chan struct{}) {
@@ -1214,7 +1775,8 @@ func (c *runtimeController) trackPerchWindow(target uintptr, ch chan struct{}) {
 			}
 			physW, physH := c.win.LogicalToPhysical(c.width, c.height)
 			targetWA := win.GetMonitorForWindow(target).Work
-			x, y, sc := computeWindowTopPlacement(rc, targetWA, physW, physH, relX, c.effectiveAnchors())
+			cfg := c.stage.Config()
+			x, y, sc := computeWindowTopPlacement(rc, targetWA, physW, physH, relX, c.win.DPIScale(), c.effectiveAnchors(), cfg.PeekWindowTopOffsetPx)
 			c.mu.Lock()
 			c.curScale = sc
 			c.mu.Unlock()
@@ -1314,10 +1876,19 @@ func main() {
 		DebugNoAuth: *debugNoAuth,
 		Flow:        flow,
 		Packs:       store,
+		OnBeforePackInstall: func(_ string) {
+			ctrl.video.Close()
+		},
 		OnPackSwap: func(p *avatar.Pack) {
 			ctrl.stage.ApplyPack(p)
+			ctrl.syncSizeToActivePack()
+			ctrl.repositionActivePeek()
 			ctrl.markDirty()
+			ctrl.refreshSettingsUI()
 		},
+		OnGetConfig:       ctrl.runtimeConfigSnapshot,
+		OnUpdateConfig:    ctrl.updateRuntimeConfig,
+		OnTriggerBehavior: ctrl.triggerBehavior,
 		OnPackInstall: func(archivePath string) error {
 			if err := os.MkdirAll(*packsDir, 0o755); err != nil {
 				return err
@@ -1421,6 +1992,7 @@ func main() {
 		OnMouseDown:   ctrl.onMouseDown,
 		OnMouseMove:   ctrl.onMouseMove,
 		OnMouseUp:     ctrl.onMouseUp,
+		OnMouseWheel:  ctrl.onMouseWheel,
 		OnCaptureLost: ctrl.onCaptureLost,
 		OnMouseLeave:  ctrl.onMouseLeave,
 		OnRightClick:  ctrl.onRightClick,
@@ -1428,6 +2000,17 @@ func main() {
 			ctrl.mu.RLock()
 			defer ctrl.mu.RUnlock()
 			return ctrl.hoverID != ""
+		},
+		OnCursorKind: func() string {
+			ctrl.mu.RLock()
+			defer ctrl.mu.RUnlock()
+			if ctrl.resizing || ctrl.hoverID == "resize_grip" {
+				return "nwse"
+			}
+			if ctrl.hoverID != "" {
+				return "hand"
+			}
+			return ""
 		},
 		OnTrayLeftClick: func() { ctrl.executeAction("toggle_vis", "") },
 		OnTrayAction:    ctrl.executeAction,
@@ -1441,6 +2024,55 @@ func main() {
 		},
 	})
 	ctrl.win = nw
+	ctrl.settingsWin = win.NewSettingsWindow(dpiScale, win.SettingsCallbacks{
+		GetState: ctrl.settingsSnapshot,
+		SetPeekSide: func(px int) {
+			v := px
+			_, _ = ctrl.updateRuntimeConfig(api.UpdateConfigRequest{PeekSideOffsetPx: &v})
+		},
+		SetPeekTop: func(px int) {
+			v := px
+			_, _ = ctrl.updateRuntimeConfig(api.UpdateConfigRequest{PeekWindowTopOffsetPx: &v})
+		},
+		SetPeekTaskbar: func(px int) {
+			v := px
+			_, _ = ctrl.updateRuntimeConfig(api.UpdateConfigRequest{PeekTaskbarOffsetPx: &v})
+		},
+		ResetOffsets: func() {
+			z := 0
+			_, _ = ctrl.updateRuntimeConfig(api.UpdateConfigRequest{
+				PeekSideOffsetPx:      &z,
+				PeekWindowTopOffsetPx: &z,
+				PeekTaskbarOffsetPx:   &z,
+			})
+		},
+		TriggerBehavior: func(beh string) {
+			_ = ctrl.triggerBehavior(beh)
+		},
+		SetVolume: func(vol int) {
+			v := vol
+			_, _ = ctrl.updateRuntimeConfig(api.UpdateConfigRequest{AudioVolume: &v})
+		},
+		SetFrequency: func(freq string) {
+			f := freq
+			_, _ = ctrl.updateRuntimeConfig(api.UpdateConfigRequest{IdleFrequency: &f})
+		},
+		ToggleStroll: func() {
+			next := !ctrl.stage.Config().StrollEnabled
+			_, _ = ctrl.updateRuntimeConfig(api.UpdateConfigRequest{StrollEnabled: &next})
+		},
+		TogglePinned: func() {
+			next := !ctrl.stage.Config().Pinned
+			_, _ = ctrl.updateRuntimeConfig(api.UpdateConfigRequest{Pinned: &next})
+		},
+		TogglePowerFPS: func() {
+			next := !ctrl.stage.Config().PowerSaverFPS
+			_, _ = ctrl.updateRuntimeConfig(api.UpdateConfigRequest{PowerSaverFPS: &next})
+		},
+		ActivatePack: func(id string) {
+			ctrl.executeAction("activate_pack", id)
+		},
+	})
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)

@@ -89,12 +89,13 @@ func ValidateDraft(rootDir string, cfg AvatarConfig, dlg DialoguesConfig) Valida
 		addErr("meta.version", "meta.version 不能为空（例如 1.0.0）")
 	}
 
-	checkRel := func(field, rel string) bool {
+	allowSeqDir := strings.EqualFold(cfg.Renderer.Type, "alpha_sequence")
+	checkRel := func(field, rel string, allowDir bool) bool {
 		rel = strings.TrimSpace(rel)
 		if rel == "" {
 			return true
 		}
-		if _, err := resolvePackAsset(rootDir, rel); err != nil {
+		if _, err := resolvePackAssetOptDir(rootDir, rel, allowDir); err != nil {
 			addErr(field, err.Error())
 			return false
 		}
@@ -102,7 +103,7 @@ func ValidateDraft(rootDir string, cfg AvatarConfig, dlg DialoguesConfig) Valida
 	}
 	checkClip := func(field string, c *ClipRef) {
 		if c != nil && !c.IsEmpty() {
-			checkRel(field, c.Src)
+			checkRel(field, c.Src, allowSeqDir)
 		}
 	}
 
@@ -124,7 +125,7 @@ func ValidateDraft(rootDir string, cfg AvatarConfig, dlg DialoguesConfig) Valida
 		checkClip(prefix+".exit_to_idle", slot.ExitToIdle)
 		checkClip(prefix+".loop", slot.Loop)
 		checkClip(prefix+".once", slot.Once)
-		checkRel(prefix+".fallback_image", slot.FallbackImage)
+		checkRel(prefix+".fallback_image", slot.FallbackImage, false)
 		for i, v := range slot.Variants {
 			checkClip(fmt.Sprintf("%s.variants[%d]", prefix, i), &v)
 		}
@@ -172,8 +173,8 @@ func ValidateDraft(rootDir string, cfg AvatarConfig, dlg DialoguesConfig) Valida
 
 	checkDialogueList := func(prefix string, list []DialogueEntry) {
 		for i, d := range list {
-			checkRel(fmt.Sprintf("%s[%d].audio", prefix, i), d.Audio)
-			checkRel(fmt.Sprintf("%s[%d].sub_audio", prefix, i), d.SubAudio)
+			checkRel(fmt.Sprintf("%s[%d].audio", prefix, i), d.Audio, false)
+			checkRel(fmt.Sprintf("%s[%d].sub_audio", prefix, i), d.SubAudio, false)
 		}
 	}
 	for st, list := range dlg.States {
@@ -220,6 +221,48 @@ func SaveDir(dir string, cfg AvatarConfig, dlg DialoguesConfig) error {
 		}
 		if err := atomicWriteFile(dlgPath, dlgBuf.Bytes()); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// SaveLocaleDialogues atomically writes/updates optional dialogues.<lang>.toml override manifests
+// and removes any stale dialogues.<lang>.toml no longer present in locales.
+func SaveLocaleDialogues(dir string, locales map[string]DialoguesConfig) error {
+	if locales == nil {
+		return nil
+	}
+	want := make(map[string]DialoguesConfig, len(locales))
+	for rawTag, d := range locales {
+		tag := normalizeLocaleTag(rawTag)
+		if tag == "" || strings.Contains(tag, "/") || strings.Contains(tag, `\`) || strings.Contains(tag, "..") {
+			continue
+		}
+		if d.Lang == "" {
+			d.Lang = tag
+		}
+		want[tag] = d
+		var buf bytes.Buffer
+		if err := toml.NewEncoder(&buf).Encode(d); err != nil {
+			return fmt.Errorf("encode dialogues.%s.toml: %w", tag, err)
+		}
+		if err := atomicWriteFile(filepath.Join(dir, "dialogues."+tag+".toml"), buf.Bytes()); err != nil {
+			return err
+		}
+	}
+	ents, err := os.ReadDir(dir)
+	if err == nil {
+		for _, e := range ents {
+			if e.IsDir() {
+				continue
+			}
+			lower := strings.ToLower(e.Name())
+			if strings.HasPrefix(lower, "dialogues.") && strings.HasSuffix(lower, ".toml") && lower != "dialogues.toml" {
+				tag := normalizeLocaleTag(e.Name()[len("dialogues.") : len(e.Name())-len(".toml")])
+				if _, keep := want[tag]; !keep {
+					_ = os.Remove(filepath.Join(dir, e.Name()))
+				}
+			}
 		}
 	}
 	return nil

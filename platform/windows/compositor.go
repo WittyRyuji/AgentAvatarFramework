@@ -12,11 +12,14 @@ import (
 
 // RenderParams carries per-frame animation & multi-agent fairy-glow compositing inputs.
 type RenderParams struct {
-	Scale      float32 // 0.35..1.0 (pivoted at (0.5, 0.352))
-	Bounce     float32 // L2D touch squash-and-stretch impulse
-	Warp       float32 // 0 = normal character, 1 = condensed starlight orb
-	TimeSec    float32 // elapsed seconds for orb flare & fairy wisp shimmer
-	MultiAgent multiagent.SceneFrame
+	Scale          float32 // 0.35..1.0 (perching scale pivoted at (0.5, 0.352))
+	ContentScale   float32 // optional Studio-authored zoom inside canvas (default 1.0)
+	ContentOffsetX float32 // optional Studio-authored normalized X pan (-0.6..0.6)
+	ContentOffsetY float32 // optional Studio-authored normalized Y pan (-0.6..0.6)
+	Bounce         float32 // L2D touch squash-and-stretch impulse
+	Warp           float32 // 0 = normal character, 1 = condensed starlight orb
+	TimeSec        float32 // elapsed seconds for orb flare & fairy wisp shimmer
+	MultiAgent     multiagent.SceneFrame
 }
 
 func smoothstep32(edge0, edge1, x float32) float32 {
@@ -577,10 +580,21 @@ func RenderCharacterLayer(dst []byte, winW, winH int, snap RenderSnapshot, p Ren
 	hasBounce := p.Bounce > 0.0005 || p.Bounce < -0.0005
 	hasWarp := p.Warp > 0.001
 
-	if !hasScale && !hasBounce && !hasWarp && (!snap.IsMixing || snap.Mix <= 0.001 || snap.FrameB == nil) && snap.FrameA.IsNV12 {
+	cScale := p.ContentScale
+	if cScale <= 0 {
+		cScale = 1.0
+	}
+	hasContentXform := math.Abs(float64(cScale-1.0)) > 0.002 ||
+		math.Abs(float64(p.ContentOffsetX)) > 0.001 ||
+		math.Abs(float64(p.ContentOffsetY)) > 0.001
+	srcAspect := float32(snap.FrameA.Width) / float32(max(1, snap.FrameA.Height))
+	dstAspect := float32(winW) / float32(max(1, canvasH))
+	hasCustomRatio := math.Abs(float64(dstAspect-srcAspect)) > 0.09
+
+	if !hasScale && !hasBounce && !hasWarp && !hasContentXform && !hasCustomRatio && (!snap.IsMixing || snap.Mix <= 0.001 || snap.FrameB == nil) && snap.FrameA.IsNV12 {
 		renderNV12FastPath(dst, winW, canvasTop, canvasH, snap.FrameA, snap.KeyA, snap.FlipA)
 	} else {
-		renderCharacterGeneral(dst, winW, canvasTop, canvasH, snap, p, sc, hasScale, hasBounce, hasWarp)
+		renderCharacterGeneral(dst, winW, canvasTop, canvasH, snap, p, sc, hasScale, hasBounce, hasWarp, cScale, hasContentXform || hasCustomRatio)
 	}
 
 	// Multi-agent fairy-glow presence: zero cost when 0 active wisps.
@@ -599,15 +613,38 @@ func RenderCharacterLayer(dst []byte, winW, winH int, snap RenderSnapshot, p Ren
 	}
 }
 
-func renderCharacterGeneral(dst []byte, winW, canvasTop, canvasH int, snap RenderSnapshot, p RenderParams, sc float32, hasScale, hasBounce, hasWarp bool) {
+func renderCharacterGeneral(dst []byte, winW, canvasTop, canvasH int, snap RenderSnapshot, p RenderParams, sc float32, hasScale, hasBounce, hasWarp bool, cScale float32, useFraming bool) {
 	invSc := float32(1.0) / sc
-	forceSSAA := sc < 0.92
+	forceSSAA := sc < 0.92 || (useFraming && cScale < 0.92)
 	aaBoost := float32(1.0)
 	if forceSSAA {
 		aaBoost = 1.18
 	}
-	du := (aaBoost / float32(winW)) * invSc
-	dv := (aaBoost / float32(canvasH)) * invSc
+
+	// Optional WYSIWYG aspect-preserving contain + Studio pan/scale transform.
+	var frameScaleX, frameScaleY, frameOffX, frameOffY float32 = 1.0, 1.0, 0.0, 0.0
+	if useFraming && snap.FrameA != nil && snap.FrameA.Width > 0 && snap.FrameA.Height > 0 {
+		srcAspect := float32(snap.FrameA.Width) / float32(snap.FrameA.Height)
+		dstAspect := float32(winW) / float32(max(1, canvasH))
+		fitW := float32(1.0)
+		fitH := float32(1.0)
+		if math.Abs(float64(dstAspect-srcAspect)) > 0.09 {
+			if dstAspect > srcAspect {
+				fitW = srcAspect / dstAspect
+			} else {
+				fitH = dstAspect / srcAspect
+			}
+		}
+		frameScaleX = fitW * cScale
+		frameScaleY = fitH * cScale
+		frameOffX = p.ContentOffsetX
+		frameOffY = p.ContentOffsetY
+	}
+	invFrameX := float32(1.0) / float32(math.Max(0.05, float64(frameScaleX)))
+	invFrameY := float32(1.0) / float32(math.Max(0.05, float64(frameScaleY)))
+
+	du := (aaBoost / float32(winW)) * invSc * invFrameX
+	dv := (aaBoost / float32(canvasH)) * invSc * invFrameY
 
 	var invSx, invSy, bounceOffY float32
 	if hasBounce {
@@ -669,6 +706,10 @@ func renderCharacterGeneral(dst []byte, winW, canvasTop, canvasH int, snap Rende
 				if hasScale {
 					bu = 0.5 + (bu-0.5)*invSc
 					bv = 0.347 + (bv-0.347)*invSc
+				}
+				if useFraming {
+					bu = 0.5 + (bu-0.5-frameOffX)*invFrameX
+					bv = 0.5 + (bv-0.5-frameOffY)*invFrameY
 				}
 				if hasBounce {
 					bu = 0.5 + (bu-0.5)*invSx

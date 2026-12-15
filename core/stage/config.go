@@ -26,8 +26,13 @@ type RuntimeConfig struct {
 	IdleFrequency string `toml:"idle_frequency"` // quiet | relaxed | normal | lively
 	SelfName      string `toml:"self_name"`
 	UserName      string `toml:"user_name"`
-	DebugNoAuth   bool   `toml:"debug_no_auth"`
-	PowerSaverFPS bool   `toml:"power_saver_fps"`
+	Language      string `toml:"language"`
+	DebugNoAuth           bool              `toml:"debug_no_auth"`
+	PowerSaverFPS         bool              `toml:"power_saver_fps"`
+	PeekSideOffsetPx      int               `toml:"peek_side_offset_px"`       // Mirrored px (+ tucks deeper into edge: right +px / left -px; - pulls inward)
+	PeekWindowTopOffsetPx int               `toml:"peek_window_top_offset_px"` // Vertical px (+ moves down onto window top, - moves up)
+	PeekTaskbarOffsetPx   int               `toml:"peek_taskbar_offset_px"`    // Vertical px (+ moves down onto taskbar, - moves up)
+	PackSizes             map[string][2]int `toml:"pack_sizes,omitempty"`      // Per-pack memorized [width, height] logical size
 }
 
 // DefaultRuntimeConfig returns sane out-of-the-box defaults.
@@ -76,8 +81,17 @@ func LoadRuntimeConfig(path string) RuntimeConfig {
 	if _, err := toml.Decode(string(raw), &loaded); err != nil {
 		return cfg
 	}
-	if loaded.Width >= 140 && loaded.Width <= 460 && loaded.Height >= 220 && loaded.Height <= 820 {
+	if loaded.Width >= 120 && loaded.Width <= 960 && loaded.Height >= 180 && loaded.Height <= 1080 {
 		cfg.Width, cfg.Height = loaded.Width, loaded.Height
+	}
+	if len(loaded.PackSizes) > 0 {
+		cfg.PackSizes = make(map[string][2]int, len(loaded.PackSizes))
+		for id, sz := range loaded.PackSizes {
+			k := strings.TrimSpace(id)
+			if k != "" && sz[0] >= 120 && sz[0] <= 960 && sz[1] >= 180 && sz[1] <= 1080 {
+				cfg.PackSizes[k] = sz
+			}
+		}
 	}
 	cfg.ActivePackID = strings.TrimSpace(loaded.ActivePackID)
 	cfg.HasHome = loaded.HasHome
@@ -91,9 +105,18 @@ func LoadRuntimeConfig(path string) RuntimeConfig {
 	}
 	cfg.SelfName = strings.TrimSpace(loaded.SelfName)
 	cfg.UserName = strings.TrimSpace(loaded.UserName)
+	cfg.Language = strings.TrimSpace(loaded.Language)
 	cfg.DebugNoAuth = loaded.DebugNoAuth
 	cfg.PowerSaverFPS = loaded.PowerSaverFPS
+	cfg.PeekSideOffsetPx = ClampPeekOffsetPx(loaded.PeekSideOffsetPx)
+	cfg.PeekWindowTopOffsetPx = ClampPeekOffsetPx(loaded.PeekWindowTopOffsetPx)
+	cfg.PeekTaskbarOffsetPx = ClampPeekOffsetPx(loaded.PeekTaskbarOffsetPx)
 	return cfg
+}
+
+// ClampPeekOffsetPx bounds user-configured pixel fine-tuning offsets to a safe range.
+func ClampPeekOffsetPx(v int) int {
+	return clampInt(v, -200, 200)
 }
 
 // SaveRuntimeConfig writes config.toml atomically with owner-only permissions.

@@ -123,6 +123,7 @@ const (
 	biRGB                    = 0
 	dibRGBColors             = 0
 	idcArrow                 = 32512
+	idcSizeNWSE              = 32642
 	idcHand                  = 32649
 	wmDestroy                = 0x0002
 	wmSetCursor              = 0x0020
@@ -130,6 +131,8 @@ const (
 	wmLButtonDown            = 0x0201
 	wmLButtonUp              = 0x0202
 	wmRButtonUp              = 0x0205
+	wmMouseWheel             = 0x020A
+	mkControl                = 0x0008
 	wmCaptureChanged         = 0x0215
 	wmMouseLeave             = 0x02A3
 	wmAppRun                 = 0x8001

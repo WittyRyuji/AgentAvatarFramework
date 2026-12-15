@@ -1,0 +1,44 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+      - name: Run full tests and build Windows binaries
+        shell: pwsh
+        run: |
+          ./scripts/build_all.ps1 -WithChecksums
+      - name: Package release archive
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'aaf-release'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item bin/aaf.exe, bin/aaf-runtime.exe, bin/aaf-studio.exe, bin/SHA256SUMS.txt $stage
+          Copy-Item scripts/install.ps1, scripts/uninstall.ps1, README.md, docs/architecture.md $stage
+          Copy-Item -Recurse examples $stage
+          $zipName = "AgentAvatarFramework-${{ github.ref_name }}-windows-amd64.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipName -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $zipName).Hash.ToLowerInvariant()
+          Add-Content -Path bin/SHA256SUMS.txt -Value "$hash  $zipName" -Encoding ascii
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            AgentAvatarFramework-*-windows-amd64.zip
+            bin/aaf.exe
+            bin/aaf-runtime.exe
+            bin/aaf-studio.exe
+            bin/SHA256SUMS.txt
+          generate_release_notes: true

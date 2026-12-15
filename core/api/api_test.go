@@ -147,3 +147,74 @@ func TestAPIAuthValidationOpenAPIAndSSE(t *testing.T) {
 		t.Fatalf("unexpected SSE event: %+v", streamed)
 	}
 }
+
+func TestConfigAndBehaviorEndpoints(t *testing.T) {
+	flow := eventflow.New(eventflow.Options{})
+	defer flow.Close()
+
+	stateCfg := RuntimeConfigResponse{
+		Width:  240,
+		Height: 430,
+	}
+	lastBeh := ""
+	r := NewServer(ServerConfig{
+		Version:     "test",
+		Token:       "tok",
+		DebugNoAuth: false,
+		Flow:        flow,
+		OnGetConfig: func() RuntimeConfigResponse { return stateCfg },
+		OnUpdateConfig: func(req UpdateConfigRequest) (RuntimeConfigResponse, error) {
+			if req.PeekSideOffsetPx != nil {
+				stateCfg.PeekSideOffsetPx = *req.PeekSideOffsetPx
+				stateCfg.EffectiveSideOffsetPx = *req.PeekSideOffsetPx
+			}
+			if req.PeekWindowTopOffsetPx != nil {
+				stateCfg.PeekWindowTopOffsetPx = *req.PeekWindowTopOffsetPx
+				stateCfg.EffectiveWindowTopOffPx = *req.PeekWindowTopOffsetPx
+			}
+			if req.PeekTaskbarOffsetPx != nil {
+				stateCfg.PeekTaskbarOffsetPx = *req.PeekTaskbarOffsetPx
+				stateCfg.EffectiveTaskbarOffsetPx = *req.PeekTaskbarOffsetPx
+			}
+			return stateCfg, nil
+		},
+		OnTriggerBehavior: func(beh string) error {
+			lastBeh = beh
+			return nil
+		},
+	})
+	srv := httptest.NewServer(r.Handler())
+	defer srv.Close()
+
+	// Valid partial update.
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/config", strings.NewReader(`{"peekSideOffsetPx":10,"peekWindowTopOffsetPx":6,"peekTaskbarOffsetPx":-4}`))
+	req.Header.Set("Authorization", "Bearer tok")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/config failed: %v %v", err, resp)
+	}
+	var got RuntimeConfigResponse
+	_ = json.NewDecoder(resp.Body).Decode(&got)
+	_ = resp.Body.Close()
+	if got.PeekSideOffsetPx != 10 || got.PeekWindowTopOffsetPx != 6 || got.PeekTaskbarOffsetPx != -4 {
+		t.Fatalf("unexpected config response: %+v", got)
+	}
+
+	// Out-of-bounds value returns 422.
+	reqBad, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/config", strings.NewReader(`{"peekSideOffsetPx":999}`))
+	reqBad.Header.Set("Authorization", "Bearer tok")
+	badResp, err := http.DefaultClient.Do(reqBad)
+	if err != nil || badResp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for out-of-range offset, got %v %v", err, badResp)
+	}
+	_ = badResp.Body.Close()
+
+	// Trigger behavior.
+	reqBeh, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/behavior", strings.NewReader(`{"behavior":"peek_left"}`))
+	reqBeh.Header.Set("Authorization", "Bearer tok")
+	behResp, err := http.DefaultClient.Do(reqBeh)
+	if err != nil || behResp.StatusCode != http.StatusOK || lastBeh != "peek_left" {
+		t.Fatalf("POST /v1/behavior failed: err=%v resp=%v lastBeh=%q", err, behResp, lastBeh)
+	}
+	_ = behResp.Body.Close()
+}

@@ -131,4 +131,45 @@ text = "%Self%收到，%User%！"
 	if len(scene.BackWisps)+len(scene.FrontWisps) != 1 {
 		t.Fatalf("expected 1 orbiting fairy wisp, got %+v", scene)
 	}
+
+	// 4. Peek pixel fine-tuning offsets & per-pack sizes persist cleanly and clamp out-of-range values.
+	st.UpdateConfig(func(c *RuntimeConfig) {
+		c.PeekSideOffsetPx = 12
+		c.PeekWindowTopOffsetPx = 8
+		c.PeekTaskbarOffsetPx = -6
+		c.Width = 340
+		c.Height = 608
+		c.PackSizes = map[string][2]int{
+			"gpt-chan":      {340, 608},
+			"iris-official": {240, 430},
+		}
+	})
+	loadedOff := LoadRuntimeConfig(cfgPath)
+	if loadedOff.PeekSideOffsetPx != 12 || loadedOff.PeekWindowTopOffsetPx != 8 || loadedOff.PeekTaskbarOffsetPx != -6 {
+		t.Fatalf("peek offset config roundtrip failed: %+v", loadedOff)
+	}
+	if loadedOff.Width != 340 || loadedOff.Height != 608 || loadedOff.PackSizes["gpt-chan"] != [2]int{340, 608} || loadedOff.PackSizes["iris-official"] != [2]int{240, 430} {
+		t.Fatalf("per-pack size config roundtrip failed: %+v", loadedOff)
+	}
+	if ClampPeekOffsetPx(999) != 200 || ClampPeekOffsetPx(-999) != -200 {
+		t.Fatalf("ClampPeekOffsetPx bounds broken")
+	}
+
+	// 5. Peek random chatter & click-to-chatter while hanging on screen edge.
+	p.Dialogues.Peek = map[string][]avatar.DialogueEntry{
+		"side": {{Text: "偷偷挂在屏边摸会儿鱼~"}},
+	}
+	st.ApplyFlowEvent(schema.FlowEvent{Seq: 3, State: schema.StateIdle})
+	st.HideBubble()
+	st.SetBehavior("peek_right")
+	if !st.MaybeTriggerPeekThought(time.Now().Add(10 * time.Second)) {
+		t.Fatal("expected MaybeTriggerPeekThought to fire after initial peek delay")
+	}
+	if b := st.Bubble(time.Now()); !b.Visible || b.Body != "偷偷挂在屏边摸会儿鱼~" {
+		t.Fatalf("unexpected peek bubble: %+v", b)
+	}
+	st.HideBubble()
+	if z, ok := st.HandlePoke(0.5, 0.5); !ok || z != "peek" {
+		t.Fatalf("expected clicking while peeking to trigger peek chatter, got (%q, %v)", z, ok)
+	}
 }

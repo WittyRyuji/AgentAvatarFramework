@@ -30,6 +30,7 @@
       "bg.raw": "原图",
       "stage.empty": "在右侧拖入或选择视频 / 透明立绘",
       "sim.title": "模拟预览",
+      "sim.multi": "多 Agent",
       "export.pack": "导出 .aafpack",
       "export.activate": "打包并激活",
       "val.ok": "{ready}/{total} 骨架完备 · 可打包",
@@ -40,6 +41,9 @@
       "modal.new.name": "角色名称",
       "modal.new.author": "作者",
       "modal.new.create": "创建并打开",
+      "modal.state.title": "新增扩展状态",
+      "modal.state.desc": "输入扩展状态标识符（仅支持小写英文、数字、下划线或连字符，如 sleeping、thinking）。",
+      "modal.state.key": "状态 Key",
       "modal.import.title": "导入 / 克隆现有角色包",
       "modal.import.desc": "可直接从本机已安装的 .aafpack 克隆草稿进行二次编辑，或拖拽本地 .aafpack 文件。",
       "modal.import.drop": "点击选择或拖拽本地 .aafpack 文件到此处",
@@ -90,6 +94,7 @@
       "bg.raw": "Raw",
       "stage.empty": "Drop or pick a video / transparent PNG on the right",
       "sim.title": "Simulate",
+      "sim.multi": "Multi-Agent",
       "export.pack": "Export .aafpack",
       "export.activate": "Pack & Activate",
       "val.ok": "{ready}/{total} Backbone Ready",
@@ -100,6 +105,9 @@
       "modal.new.name": "Display Name",
       "modal.new.author": "Author",
       "modal.new.create": "Create & Open",
+      "modal.state.title": "Add Custom State",
+      "modal.state.desc": "Enter a lowercase state key (letters, digits, - or _, e.g. sleeping, thinking).",
+      "modal.state.key": "State Key",
       "modal.import.title": "Import / Clone Pack",
       "modal.import.desc": "Clone an installed .aafpack into an editable draft or drop a local .aafpack archive below.",
       "modal.import.drop": "Click or drop a local .aafpack file here",
@@ -125,8 +133,12 @@
   };
 
   const BACKBONE_KEYS = ["idle", "working", "asking", "error"];
-  const ICON_PLAY = `<svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>`;
+  const ICON_PLAY = `<svg viewBox="0 0 24 24" width="11" height="11" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>`;
+  const ICON_PAUSE = `<svg viewBox="0 0 24 24" width="11" height="11" fill="currentColor"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>`;
   const ICON_EYE = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>`;
+  const ICON_UPLOAD = `<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>`;
+  const ICON_CLEAR = `<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
+  const ICON_DEL = `<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>`;
   const ICON_CHEV = `<svg class="dd-chev" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>`;
 
   const state = {
@@ -141,6 +153,15 @@
     selectedHitbox: -1,
     previewMediaPath: "",
     previewKind: "",
+    previewOnce: false,
+    previewReturnTo: "",
+    previewLoopStartMs: 0,
+    previewLoopEndMs: 0,
+    seqImages: [],
+    seqSpeed: 1.0,
+    seqStartedAt: 0,
+    dlgLocale: "",
+    bubbleTimer: null,
     saveTimer: null,
     dragging: null,
     advOpen: {}
@@ -282,9 +303,27 @@
       item.type = "button";
       const isSel = state.current && p.id === state.current.id;
       item.className = `dd-item ${isSel ? "selected" : ""}`;
-      item.innerHTML = `<span class="dd-label">${esc(p.name || p.id)}</span><span class="dd-item-sub">v${esc(p.version || "1.0.0")}</span>`;
-      item.onclick = (e) => {
+      const canDel = state.projects.length > 1;
+      item.innerHTML = `<span class="dd-label">${esc(p.name || p.id)}</span>
+        <span class="dd-item-actions">
+          <span class="dd-item-sub">v${esc(p.version || "1.0.0")}</span>
+          ${canDel ? `<span class="dd-del-btn" data-del-proj="${esc(p.id)}" title="Delete">✕</span>` : ""}
+        </span>`;
+      item.onclick = async (e) => {
         e.stopPropagation();
+        const delBtn = e.target.closest("[data-del-proj]");
+        if (delBtn) {
+          const delId = delBtn.dataset.delProj;
+          try {
+            await api(`/studio/api/projects/${encodeURIComponent(delId)}`, { method: "DELETE" });
+            toast(state.lang === "zh-CN" ? `已删除草稿 ${delId}` : `Deleted draft ${delId}`);
+            if (state.current?.id === delId) state.current = null;
+            await loadProjectList();
+          } catch (err) {
+            toast(err.message, "err");
+          }
+          return;
+        }
         closeAllDropdowns();
         openProject(p.id);
       };
@@ -349,6 +388,25 @@
     d.touch = d.touch || {};
     d.workingThoughts = d.workingThoughts || [];
     detail.dialogues = d;
+
+    const locs = detail.localeDialogues || {};
+    for (const [tag, ld] of Object.entries(locs)) {
+      ld.lang = ld.lang || tag;
+      if (typeof ld.subProbability !== "number") ld.subProbability = 0.10;
+      ld.states = ld.states || {};
+      ld.touch = ld.touch || {};
+      ld.workingThoughts = ld.workingThoughts || [];
+    }
+    detail.localeDialogues = locs;
+    if (state.dlgLocale && !locs[state.dlgLocale]) state.dlgLocale = "";
+  }
+
+  function activeDialogueConfig() {
+    if (!state.current) return null;
+    if (state.dlgLocale && state.current.localeDialogues?.[state.dlgLocale]) {
+      return state.current.localeDialogues[state.dlgLocale];
+    }
+    return state.current.dialogues;
   }
 
   function scheduleSave(immediate = false) {
@@ -359,7 +417,11 @@
         const updated = await api(`/studio/api/projects/${encodeURIComponent(state.current.id)}/config`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ config: state.current.config, dialogues: state.current.dialogues })
+          body: JSON.stringify({
+            config: state.current.config,
+            dialogues: state.current.dialogues,
+            localeDialogues: state.current.localeDialogues || {}
+          })
         });
         ensureDefaults(updated);
         state.current.validation = updated.validation;
@@ -375,19 +437,32 @@
     state.saveTimer = setTimeout(run, 340);
   }
 
+  function syncPresetsFromCanvas(c) {
+    const w = Math.max(160, Math.min(600, Math.round(Number(c.canvas.width) || 240)));
+    const h = Math.max(200, Math.min(760, Math.round(Number(c.canvas.height) || 430)));
+    c.canvas.width = w;
+    c.canvas.height = h;
+    c.canvas.presets = {
+      s: [Math.max(140, Math.round(w * 0.79)), Math.max(180, Math.round(h * 0.79))],
+      m: [w, h],
+      l: [Math.min(760, Math.round(w * 1.25)), Math.min(860, Math.round(h * 1.25))]
+    };
+  }
+
   function syncCanvasSize() {
     if (!state.current) return;
-    const w = Math.max(160, Math.min(480, Number(state.current.config.canvas.width) || 240));
-    const h = Math.max(220, Math.min(760, Number(state.current.config.canvas.height) || 430));
+    const w = Math.max(160, Math.min(600, Math.round(Number(state.current.config.canvas.width) || 240)));
+    const h = Math.max(200, Math.min(760, Math.round(Number(state.current.config.canvas.height) || 430)));
     canvas.width = w;
     canvas.height = h;
     offCanvas.width = w;
     offCanvas.height = h;
     overlaySvg.setAttribute("viewBox", `0 0 ${w} ${h}`);
     const stage = $("#canvasStage");
-    const scale = Math.min(330 / w, 520 / h);
+    const scale = Math.min(440 / w, 520 / h);
     stage.style.width = Math.round(w * scale) + "px";
     stage.style.height = Math.round(h * scale) + "px";
+    stage.classList.toggle("can-pan", state.toolMode === "preview");
   }
 
   function renderValidationDock() {
@@ -469,62 +544,190 @@
     return `/studio/api/projects/${encodeURIComponent(state.current.id)}/files/${rel.split("/").map(encodeURIComponent).join("/")}`;
   }
 
-  function setPreviewMedia(rel) {
+  function substText(raw) {
+    if (!raw || !state.current) return raw || "";
+    const dn = state.current.config.meta?.defaultNames || {};
+    const selfName = dn.self || state.current.config.meta?.name || "Iris";
+    const userName = dn.user || "User";
+    return String(raw).replace(/%Self%/gi, selfName).replace(/%User%/gi, userName);
+  }
+
+  function showSimBubble(speaker, text, tone = "normal") {
+    const el = $("#simBubble");
+    if (!el) return;
+    if (state.bubbleTimer) { clearTimeout(state.bubbleTimer); state.bubbleTimer = null; }
+    if (!text) { el.classList.add("hidden"); return; }
+    el.dataset.tone = tone;
+    el.innerHTML = `<div class="sim-bubble-head">${esc(speaker)}</div><div>${esc(substText(text))}</div>`;
+    el.classList.remove("hidden");
+    state.bubbleTimer = setTimeout(() => el.classList.add("hidden"), 5500);
+  }
+
+  function updateVideoHud() {
+    const hud = $("#videoHud");
+    const btn = $("#btnVideoPlayPause");
+    const lbl = $("#videoTimeLabel");
+    if (!hud || !btn || !lbl) return;
+    if (state.previewKind !== "video" || !state.previewMediaPath) {
+      hud.classList.add("hidden");
+      return;
+    }
+    hud.classList.remove("hidden");
+    btn.innerHTML = srcVideo.paused ? ICON_PLAY : ICON_PAUSE;
+    const cur = srcVideo.currentTime || 0;
+    const dur = Number.isFinite(srcVideo.duration) ? srcVideo.duration : 0;
+    if (state.previewLoopEndMs > state.previewLoopStartMs) {
+      lbl.textContent = `${cur.toFixed(2)}s [${(state.previewLoopStartMs / 1000).toFixed(2)}-${(state.previewLoopEndMs / 1000).toFixed(2)}s]`;
+    } else {
+      lbl.textContent = dur > 0 ? `${cur.toFixed(2)}s / ${dur.toFixed(2)}s` : `${cur.toFixed(2)}s`;
+    }
+  }
+
+  function setPreviewMedia(rel, opts = {}) {
     const sil = $("#irisSilhouetteBg");
+    state.previewOnce = !!opts.once;
+    state.previewReturnTo = opts.returnTo || "";
+    state.previewLoopStartMs = Number(opts.loopStartMs) || 0;
+    state.previewLoopEndMs = Number(opts.loopEndMs) || 0;
+
     if (!rel) {
       state.previewMediaPath = "";
       state.previewKind = "";
+      state.seqImages = [];
       srcVideo.pause();
       srcVideo.removeAttribute("src");
       sil.classList.remove("has-media");
       $("#canvasEmpty").classList.remove("hidden");
       ctx.clearRect(0, 0, canvas.width, canvas.height);
+      updateVideoHud();
       return;
     }
-    if (state.previewMediaPath === rel) return;
+    const seqAsset = (state.current?.assets || []).find(a => a.kind === "sequence" && a.path === rel);
+    const lower = rel.toLowerCase();
+    const isVid = !seqAsset && (lower.endsWith(".mp4") || lower.endsWith(".webm") || lower.endsWith(".mov"));
+    const sameMedia = state.previewMediaPath === rel && !opts.forceRestart;
     state.previewMediaPath = rel;
     sil.classList.add("has-media");
     $("#canvasEmpty").classList.add("hidden");
-    const lower = rel.toLowerCase();
     const url = mediaURL(rel);
-    if (lower.endsWith(".mp4") || lower.endsWith(".webm") || lower.endsWith(".mov")) {
+
+    if (seqAsset) {
+      state.previewKind = "sequence";
+      srcVideo.pause();
+      state.seqSpeed = Math.max(0.25, Math.min(3.0, Number(opts.speed) || 1.0));
+      state.seqStartedAt = performance.now();
+      if (!sameMedia) {
+        state.seqImages = (seqAsset.frames || []).map(fp => {
+          const im = new Image();
+          im.crossOrigin = "anonymous";
+          im.src = mediaURL(fp);
+          return im;
+        });
+      }
+      updateVideoHud();
+    } else if (isVid) {
       state.previewKind = "video";
-      srcVideo.src = url;
-      srcVideo.play().catch(() => {});
+      state.seqImages = [];
+      srcVideo.loop = !state.previewOnce;
+      srcVideo.playbackRate = Math.max(0.25, Math.min(3.0, Number(opts.speed) || 1.0));
+      const seekAndPlay = () => {
+        if (opts.startAtMs !== undefined) {
+          srcVideo.currentTime = Math.max(0, Number(opts.startAtMs) / 1000);
+        } else if (state.previewLoopStartMs > 0) {
+          srcVideo.currentTime = state.previewLoopStartMs / 1000;
+        }
+        srcVideo.play().catch(() => {});
+        updateVideoHud();
+      };
+      if (!sameMedia || srcVideo.src !== new URL(url, location.href).href) {
+        srcVideo.src = url;
+        srcVideo.onloadedmetadata = seekAndPlay;
+      } else {
+        seekAndPlay();
+      }
     } else {
       state.previewKind = "image";
+      state.seqImages = [];
       srcVideo.pause();
       srcImg.src = url;
+      updateVideoHud();
     }
   }
 
-  function firstMediaOfState(stKey) {
+  srcVideo.addEventListener("ended", () => {
+    if (state.previewOnce && state.previewReturnTo) {
+      const target = state.previewReturnTo;
+      setPreviewMedia(target);
+      document.querySelectorAll(".sim-btn[data-sim]").forEach(b => b.classList.toggle("active", b.dataset.sim === "idle"));
+    }
+  });
+
+  function clipMetaForState(stKey) {
     const slot = state.current?.config?.states?.[stKey];
-    if (!slot) return "";
-    if (slot.loop?.src) return slot.loop.src;
-    if (slot.once?.src) return slot.once.src;
-    if (slot.variants?.length && slot.variants[0].src) return slot.variants[0].src;
-    return slot.fallbackImage || "";
+    if (!slot || slot.enabled === false) return { src: "" };
+    if (stKey === "done" && slot.once?.src) {
+      return { src: slot.once.src, once: true, speed: slot.once.speed || 1.0, returnTo: firstMediaOfState("idle") };
+    }
+    if (slot.loop?.src) {
+      return { src: slot.loop.src, speed: slot.loop.speed || 1.0, loopStartMs: slot.loop.loopStartMs || 0, loopEndMs: slot.loop.loopEndMs || 0 };
+    }
+    if (slot.variants?.length && slot.variants[0].src) {
+      return { src: slot.variants[0].src, speed: slot.variants[0].speed || 1.0 };
+    }
+    return { src: slot.fallbackImage || "" };
+  }
+
+  function firstMediaOfState(stKey) {
+    return clipMetaForState(stKey).src || "";
   }
 
   function selectPreviewForCurrentTab() {
     if (!state.current) return;
     if (state.activeTab.startsWith("state:")) {
       const k = state.activeTab.slice(6);
-      setPreviewMedia(firstMediaOfState(k) || firstMediaOfState("idle"));
-      return;
+      const m = clipMetaForState(k);
+      if (m.src) return setPreviewMedia(m.src, m);
+      return setPreviewMedia(firstMediaOfState("idle"), clipMetaForState("idle"));
+    }
+    if (state.activeTab === "behaviors") {
+      const st = state.current.config.behaviors?.stroll;
+      if (st?.walk?.src) {
+        return setPreviewMedia(st.walk.src, { speed: st.walk.speed || 1.0, loopStartMs: st.walk.loopStartMs || 0, loopEndMs: st.walk.loopEndMs || 0 });
+      }
     }
     if (state.activeTab === "anchors") {
       const pk = state.current.config.behaviors?.peek;
-      setPreviewMedia(pk?.windowTop?.src || pk?.bottom?.src || firstMediaOfState("idle"));
-      return;
+      const pkSrc = pk?.windowTop?.src || pk?.bottom?.src;
+      if (pkSrc) return setPreviewMedia(pkSrc);
     }
     if (state.activeTab === "hitboxes") {
       const hb = state.current.config.hitboxes?.[state.selectedHitbox];
-      setPreviewMedia(hb?.clip?.src || firstMediaOfState("idle"));
-      return;
+      if (hb?.clip?.src) return setPreviewMedia(hb.clip.src, { once: true, speed: hb.clip.speed || 1.0, returnTo: firstMediaOfState("idle") });
     }
-    setPreviewMedia(firstMediaOfState("idle"));
+    setPreviewMedia(firstMediaOfState("idle"), clipMetaForState("idle"));
+  }
+
+  function pickDialogueForState(stKey) {
+    const dlg = state.current?.dialogues;
+    if (!dlg) return null;
+    const pool = stKey === "working" ? (dlg.workingThoughts || []) : (dlg.states?.[stKey] || []);
+    if (!pool.length) return null;
+    return pool[Math.floor(Math.random() * pool.length)];
+  }
+
+  function playHitboxTest(hb) {
+    if (!hb) return;
+    if (hb.clip?.src) {
+      setPreviewMedia(hb.clip.src, { once: true, speed: hb.clip.speed || 1.0, returnTo: firstMediaOfState("idle"), forceRestart: true });
+    }
+    const lines = state.current?.dialogues?.touch?.[hb.id] || [];
+    const entry = lines.length ? lines[Math.floor(Math.random() * lines.length)] : null;
+    if (entry?.text) showSimBubble(hb.id, entry.text, "normal");
+    else showSimBubble(hb.id, state.lang === "zh-CN" ? `触发热区：${hb.id}` : `Hitbox triggered: ${hb.id}`, "normal");
+    if (entry?.audio) {
+      audioEl.src = mediaURL(entry.audio);
+      audioEl.play().catch(() => {});
+    }
   }
 
   function smoothstep(e0, e1, x) {
@@ -536,19 +739,62 @@
     requestAnimationFrame(renderFrameLoop);
     if (!state.current || !state.previewMediaPath) return;
 
+    if (state.previewKind === "video" && !state.previewOnce && state.previewLoopEndMs > state.previewLoopStartMs && !srcVideo.paused) {
+      const curMs = srcVideo.currentTime * 1000;
+      if (curMs >= state.previewLoopEndMs) {
+        srcVideo.currentTime = state.previewLoopStartMs / 1000;
+      }
+    }
+    if (state.previewKind === "video") updateVideoHud();
+
     const w = canvas.width;
     const h = canvas.height;
     const canvasTop = Math.round(h * 0.08);
     const canvasH = Math.max(1, h - canvasTop);
 
+    const drawFramed = (media, srcW, srcH) => {
+      offCtx.clearRect(0, 0, w, h);
+      const c = state.current?.config?.canvas || {};
+      const cScale = Math.max(0.35, Math.min(2.5, Number(c.contentScale) || 1.0));
+      const cOffX = Math.max(-0.6, Math.min(0.6, Number(c.contentOffsetX) || 0.0));
+      const cOffY = Math.max(-0.6, Math.min(0.6, Number(c.contentOffsetY) || 0.0));
+      const srcAspect = srcW / Math.max(1, srcH);
+      const dstAspect = w / Math.max(1, canvasH);
+      const hasCustom = Math.abs(cScale - 1.0) > 0.002 || Math.abs(cOffX) > 0.001 || Math.abs(cOffY) > 0.001 || Math.abs(dstAspect - srcAspect) > 0.09;
+      if (!hasCustom) {
+        offCtx.drawImage(media, 0, canvasTop, w, canvasH);
+        return;
+      }
+      let fitW = w, fitH = canvasH;
+      if (Math.abs(dstAspect - srcAspect) > 0.09) {
+        if (dstAspect > srcAspect) fitW = canvasH * srcAspect;
+        else fitH = w / srcAspect;
+      }
+      const drawW = fitW * cScale;
+      const drawH = fitH * cScale;
+      const drawX = (w - drawW) * 0.5 + cOffX * w;
+      const drawY = canvasTop + (canvasH - drawH) * 0.5 + cOffY * canvasH;
+      offCtx.drawImage(media, drawX, drawY, drawW, drawH);
+    };
+
     let ready = false;
     if (state.previewKind === "video" && srcVideo.readyState >= 2) {
-      offCtx.clearRect(0, 0, w, h);
-      offCtx.drawImage(srcVideo, 0, canvasTop, w, canvasH);
+      drawFramed(srcVideo, srcVideo.videoWidth || w, srcVideo.videoHeight || canvasH);
       ready = true;
+    } else if (state.previewKind === "sequence" && state.seqImages.length > 0) {
+      const elapsedSec = Math.max(0, (performance.now() - state.seqStartedAt) / 1000) * (state.seqSpeed || 1.0);
+      const total = state.seqImages.length;
+      const idx = state.previewOnce ? Math.min(total - 1, Math.floor(elapsedSec * 24)) : Math.floor(elapsedSec * 24) % total;
+      const fr = state.seqImages[idx];
+      if (fr && fr.complete && fr.naturalWidth > 0) {
+        drawFramed(fr, fr.naturalWidth, fr.naturalHeight);
+        ready = true;
+      }
+      if (state.previewOnce && elapsedSec * 24 >= total && state.previewReturnTo) {
+        setPreviewMedia(state.previewReturnTo);
+      }
     } else if (state.previewKind === "image" && srcImg.complete && srcImg.naturalWidth > 0) {
-      offCtx.clearRect(0, 0, w, h);
-      offCtx.drawImage(srcImg, 0, canvasTop, w, canvasH);
+      drawFramed(srcImg, srcImg.naturalWidth, srcImg.naturalHeight);
       ready = true;
     }
     if (!ready) return;
@@ -643,13 +889,45 @@
     if (state.toolMode === "hitbox") {
       const list = state.current.config.hitboxes || [];
       list.forEach((hb, idx) => {
+        const sel = idx === state.selectedHitbox;
+        if (hb.shape === "polygon" && hb.points && hb.points.length >= 3) {
+          const ptsStr = hb.points.map(p => `${p[0] * W},${canvasTop + p[1] * canvasH}`).join(" ");
+          const g = mk("g", { "data-hb": idx, style: "cursor:move" });
+          g.appendChild(mk("polygon", {
+            points: ptsStr,
+            fill: sel ? "rgba(108,142,232,0.18)" : "rgba(108,142,232,0.08)",
+            stroke: sel ? "#6c8ee8" : "#969aa6",
+            "stroke-width": sel ? 1.4 : 1,
+            "vector-effect": "non-scaling-stroke",
+            "stroke-dasharray": sel ? "" : "4 3"
+          }));
+          const cx = hb.points.reduce((a, p) => a + p[0], 0) / hb.points.length * W;
+          const cy = canvasTop + hb.points.reduce((a, p) => a + p[1], 0) / hb.points.length * canvasH;
+          const lbl = mk("text", {
+            x: cx, y: cy, fill: "#ffffff", "font-size": 10, "font-weight": 600, "text-anchor": "middle",
+            style: "text-shadow:0 1px 3px rgba(0,0,0,0.92)"
+          });
+          lbl.textContent = hb.id || `poly_${idx + 1}`;
+          g.appendChild(lbl);
+          if (sel) {
+            hb.points.forEach((p, pi) => {
+              g.appendChild(mk("circle", {
+                cx: p[0] * W, cy: canvasTop + p[1] * canvasH, r: 4,
+                fill: "#ffffff", stroke: "#6c8ee8", "stroke-width": 1.3,
+                "vector-effect": "non-scaling-stroke",
+                "data-hb-pt": pi, style: "cursor:grab"
+              }));
+            });
+          }
+          overlaySvg.appendChild(g);
+          return;
+        }
         if (!hb.uv || hb.uv.length !== 4) return;
         const [u0, v0, u1, v1] = hb.uv;
         const x = u0 * W;
         const y = canvasTop + v0 * canvasH;
         const rw = Math.max(4, (u1 - u0) * W);
         const rh = Math.max(4, (v1 - v0) * canvasH);
-        const sel = idx === state.selectedHitbox;
         const g = mk("g", { "data-hb": idx, style: "cursor:move" });
         g.appendChild(mk("rect", {
           x, y, width: rw, height: rh, rx: 4,
@@ -665,6 +943,23 @@
         });
         lbl.textContent = hb.id || `zone_${idx + 1}`;
         g.appendChild(lbl);
+        if (sel) {
+          const hs = 6;
+          const corners = [
+            ["nw", x, y, "nwse-resize"],
+            ["ne", x + rw, y, "nesw-resize"],
+            ["sw", x, y + rh, "nesw-resize"],
+            ["se", x + rw, y + rh, "nwse-resize"]
+          ];
+          for (const [dir, cx, cy, cur] of corners) {
+            g.appendChild(mk("rect", {
+              x: cx - hs / 2, y: cy - hs / 2, width: hs, height: hs, rx: 1.5,
+              fill: "#ffffff", stroke: "#6c8ee8", "stroke-width": 1.2,
+              "vector-effect": "non-scaling-stroke",
+              "data-hb-handle": dir, style: `cursor:${cur}`
+            }));
+          }
+        }
         overlaySvg.appendChild(g);
       });
     } else if (state.toolMode === "anchors") {
@@ -771,12 +1066,28 @@
     }
 
     if (state.toolMode === "hitbox") {
+      const ptEl = ev.target.closest("[data-hb-pt]");
+      const hdl = ev.target.closest("[data-hb-handle]");
       const target = ev.target.closest("[data-hb]");
-      if (target) {
+      if (ptEl && target) {
         const idx = Number(target.dataset.hb);
         state.selectedHitbox = idx;
-        const uv = state.current.config.hitboxes[idx].uv;
-        state.dragging = { kind: "move_hb", idx, startPt: pt, origUV: [...uv] };
+        state.dragging = { kind: "move_hb_pt", idx, ptIdx: Number(ptEl.dataset.hbPt) };
+        renderOverlay();
+      } else if (hdl && target) {
+        const idx = Number(target.dataset.hb);
+        state.selectedHitbox = idx;
+        state.dragging = { kind: "resize_hb", idx, dir: hdl.dataset.hbHandle, origUV: [...state.current.config.hitboxes[idx].uv] };
+        renderOverlay();
+      } else if (target) {
+        const idx = Number(target.dataset.hb);
+        state.selectedHitbox = idx;
+        const hb = state.current.config.hitboxes[idx];
+        if (hb.shape === "polygon" && hb.points) {
+          state.dragging = { kind: "move_hb_poly", idx, startPt: pt, origPts: hb.points.map(p => [...p]) };
+        } else {
+          state.dragging = { kind: "move_hb", idx, startPt: pt, origUV: [...hb.uv] };
+        }
         renderInspector();
         renderOverlay();
       } else {
@@ -827,6 +1138,81 @@
       return;
     }
 
+    if (state.dragging.kind === "move_hb_pt") {
+      const u = round3(Math.max(0, Math.min(1, pt.x / W)));
+      const v = round3(Math.max(0, Math.min(1, (pt.y - canvasTop) / canvasH)));
+      const hb = state.current.config.hitboxes[state.dragging.idx];
+      if (hb?.points?.[state.dragging.ptIdx]) {
+        hb.points[state.dragging.ptIdx] = [u, v];
+      }
+      renderOverlay();
+      return;
+    }
+
+    if (state.dragging.kind === "move_hb_poly") {
+      const du = (pt.x - state.dragging.startPt.x) / W;
+      const dv = (pt.y - state.dragging.startPt.y) / canvasH;
+      const hb = state.current.config.hitboxes[state.dragging.idx];
+      hb.points = state.dragging.origPts.map(([u, v]) => [
+        round3(Math.max(0, Math.min(1, u + du))),
+        round3(Math.max(0, Math.min(1, v + dv)))
+      ]);
+      renderOverlay();
+      return;
+    }
+
+    if (state.dragging.kind === "resize_hb") {
+      const u = Math.max(0, Math.min(1, pt.x / W));
+      const v = Math.max(0, Math.min(1, (pt.y - canvasTop) / canvasH));
+      let [u0, v0, u1, v1] = state.dragging.origUV;
+      const d = state.dragging.dir;
+      if (d.includes("w")) u0 = Math.min(u1 - 0.04, u);
+      if (d.includes("e")) u1 = Math.max(u0 + 0.04, u);
+      if (d.includes("n")) v0 = Math.min(v1 - 0.04, v);
+      if (d.includes("s")) v1 = Math.max(v0 + 0.04, v);
+      state.current.config.hitboxes[state.dragging.idx].uv = [round3(u0), round3(v0), round3(u1), round3(v1)];
+      renderOverlay();
+      return;
+    }
+
+    if (state.dragging.kind === "resize_canvas") {
+      const d = state.dragging;
+      const dx = (ev.clientX - d.startClientX) / Math.max(0.2, d.dispScale);
+      const dy = (ev.clientY - d.startClientY) / Math.max(0.2, d.dispScale);
+      let nw = d.origW, nh = d.origH;
+      if (d.dir === "e" || d.dir === "se") nw = Math.round(Math.max(160, Math.min(600, d.origW + dx)));
+      if (d.dir === "s" || d.dir === "se") nh = Math.round(Math.max(200, Math.min(760, d.origH + dy)));
+      if (d.dir === "se" && ev.shiftKey) {
+        const ratio = d.origW / Math.max(1, d.origH);
+        nh = Math.round(Math.max(200, Math.min(760, nw / ratio)));
+      }
+      state.current.config.canvas.width = nw;
+      state.current.config.canvas.height = nh;
+      syncPresetsFromCanvas(state.current.config);
+      syncCanvasSize();
+      renderOverlay();
+      const badge = $("#canvasSizeBadge");
+      if (badge) {
+        badge.textContent = `${nw} × ${nh} · ${(nw / nh).toFixed(2)}`;
+        badge.classList.remove("hidden");
+      }
+      if ($("#fCanW")) $("#fCanW").value = String(nw);
+      if ($("#fCanH")) $("#fCanH").value = String(nh);
+      return;
+    }
+
+    if (state.dragging.kind === "pan_content") {
+      const d = state.dragging;
+      const rect = $("#canvasFrame").getBoundingClientRect();
+      const ox = round3(Math.max(-0.6, Math.min(0.6, d.origX + (ev.clientX - d.startClientX) / Math.max(1, rect.width))));
+      const oy = round3(Math.max(-0.6, Math.min(0.6, d.origY + (ev.clientY - d.startClientY) / Math.max(1, rect.height * 0.92))));
+      state.current.config.canvas.contentOffsetX = ox;
+      state.current.config.canvas.contentOffsetY = oy;
+      if ($("#fOffX")) $("#fOffX").value = String(ox);
+      if ($("#fOffY")) $("#fOffY").value = String(oy);
+      return;
+    }
+
     if (state.dragging.kind === "move_hb") {
       const du = (pt.x - state.dragging.startPt.x) / W;
       const dv = (pt.y - state.dragging.startPt.y) / canvasH;
@@ -841,10 +1227,72 @@
 
   window.addEventListener("pointerup", () => {
     if (!state.dragging) return;
+    const wasCanvas = state.dragging.kind === "resize_canvas";
+    const wasPan = state.dragging.kind === "pan_content";
     state.dragging = null;
+    if (wasCanvas) {
+      $("#canvasStage")?.classList.remove("resizing-canvas");
+      $("#canvasSizeBadge")?.classList.add("hidden");
+    }
+    if (wasPan) {
+      $("#canvasStage")?.classList.remove("panning");
+    }
     scheduleSave();
     renderInspector();
   });
+
+  // Free-ratio canvas edge/corner resize handles & preview-mode character pan/zoom
+  document.querySelectorAll("[data-resize-canvas]").forEach(el => {
+    el.addEventListener("pointerdown", (ev) => {
+      if (!state.current) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const origW = Number(state.current.config.canvas.width) || 240;
+      const origH = Number(state.current.config.canvas.height) || 430;
+      const rect = $("#canvasFrame").getBoundingClientRect();
+      state.dragging = {
+        kind: "resize_canvas",
+        dir: el.dataset.resizeCanvas,
+        origW, origH,
+        startClientX: ev.clientX,
+        startClientY: ev.clientY,
+        dispScale: rect.width / Math.max(1, origW)
+      };
+      $("#canvasStage")?.classList.add("resizing-canvas");
+      const badge = $("#canvasSizeBadge");
+      if (badge) {
+        badge.textContent = `${origW} × ${origH} · ${(origW / origH).toFixed(2)}`;
+        badge.classList.remove("hidden");
+      }
+    });
+  });
+
+  $("#canvasFrame").addEventListener("pointerdown", (ev) => {
+    if (!state.current || state.toolMode !== "preview") return;
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    const c = state.current.config.canvas;
+    state.dragging = {
+      kind: "pan_content",
+      origX: Number(c.contentOffsetX) || 0,
+      origY: Number(c.contentOffsetY) || 0,
+      startClientX: ev.clientX,
+      startClientY: ev.clientY
+    };
+    $("#canvasStage")?.classList.add("panning");
+  });
+
+  $("#canvasStage").addEventListener("wheel", (ev) => {
+    if (!state.current || state.toolMode !== "preview") return;
+    ev.preventDefault();
+    const c = state.current.config.canvas;
+    const cur = Number(c.contentScale) || 1.0;
+    const step = ev.deltaY < 0 ? 0.04 : -0.04;
+    const next = round3(Math.max(0.35, Math.min(2.5, cur + step)));
+    c.contentScale = next;
+    if ($("#fContentScale")) $("#fContentScale").value = String(next);
+    scheduleSave();
+  }, { passive: false });
 
   function round3(n) { return Math.round(n * 1000) / 1000; }
 
@@ -897,6 +1345,36 @@
       row.appendChild(sp);
     }
 
+    const applyUploaded = async (file) => {
+      if (!file) return;
+      try {
+        const item = await uploadAssetFile(file);
+        onChange(item.path);
+        if (item.kind !== "audio") setPreviewMedia(item.path);
+        scheduleSave(true);
+        renderInspector();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    };
+
+    const upInput = document.createElement("input");
+    upInput.type = "file";
+    upInput.style.display = "none";
+    if (kinds.includes("video") && !kinds.includes("image")) upInput.accept = ".mp4,.webm,.mov";
+    else if (kinds.includes("image") && !kinds.includes("video")) upInput.accept = ".png,.jpg,.jpeg,.webp";
+    else if (kinds.includes("audio")) upInput.accept = ".wav,.mp3,.ogg";
+    upInput.onchange = () => { if (upInput.files?.[0]) applyUploaded(upInput.files[0]); upInput.value = ""; };
+    wrap.appendChild(upInput);
+
+    const upBtn = document.createElement("button");
+    upBtn.type = "button";
+    upBtn.className = "icon-btn calm-ctl";
+    upBtn.title = state.lang === "zh-CN" ? "上传本地文件" : "Upload file";
+    upBtn.innerHTML = ICON_UPLOAD;
+    upBtn.onclick = () => upInput.click();
+    row.appendChild(upBtn);
+
     if (kinds.includes("audio")) {
       const play = document.createElement("button");
       play.type = "button";
@@ -913,8 +1391,22 @@
       pv.type = "button";
       pv.className = "icon-btn calm-ctl";
       pv.innerHTML = ICON_EYE;
-      pv.onclick = () => setPreviewMedia(currentVal);
+      pv.onclick = () => setPreviewMedia(currentVal, { forceRestart: true });
       row.appendChild(pv);
+    }
+
+    if (currentVal) {
+      const clr = document.createElement("button");
+      clr.type = "button";
+      clr.className = "icon-btn calm-ctl";
+      clr.title = state.lang === "zh-CN" ? "清除" : "Clear";
+      clr.innerHTML = ICON_CLEAR;
+      clr.onclick = () => {
+        onChange("");
+        scheduleSave();
+        renderInspector();
+      };
+      row.appendChild(clr);
     }
 
     wrap.appendChild(row);
@@ -923,19 +1415,58 @@
     wrap.addEventListener("drop", async (e) => {
       e.preventDefault();
       wrap.classList.remove("dragover");
-      const file = e.dataTransfer?.files?.[0];
-      if (!file) return;
-      try {
-        const item = await uploadAssetFile(file);
-        onChange(item.path);
-        if (item.kind !== "audio") setPreviewMedia(item.path);
-        scheduleSave(true);
-        renderInspector();
-      } catch (err) {
-        toast(err.message, "err");
-      }
+      await applyUploaded(e.dataTransfer?.files?.[0]);
     });
     return wrap;
+  }
+
+  function usedAssetPaths() {
+    const used = new Set();
+    const cfg = state.current?.config;
+    const dlg = state.current?.dialogues;
+    const add = (p) => { if (p) used.add(p); };
+    if (cfg) {
+      for (const s of Object.values(cfg.states || {})) {
+        add(s.fallbackImage); add(s.loop?.src); add(s.once?.src); add(s.enterFromIdle?.src); add(s.exitToIdle?.src);
+        for (const v of (s.variants || [])) add(v.src);
+      }
+      if (cfg.behaviors?.stroll) { add(cfg.behaviors.stroll.walk?.src); add(cfg.behaviors.stroll.stop?.src); }
+      if (cfg.behaviors?.peek) {
+        add(cfg.behaviors.peek.windowTop?.src); add(cfg.behaviors.peek.bottom?.src);
+        for (const m of (cfg.behaviors.peek.sideMoods || [])) add(m.src);
+      }
+      for (const hb of (cfg.hitboxes || [])) add(hb.clip?.src);
+    }
+    if (dlg) {
+      for (const arr of Object.values(dlg.states || {})) for (const e of arr) add(e.audio);
+      for (const e of (dlg.workingThoughts || [])) add(e.audio);
+      for (const arr of Object.values(dlg.touch || {})) for (const e of arr) add(e.audio);
+    }
+    return used;
+  }
+
+  function formatBytes(n) {
+    if (!n || n < 1024) return `${n || 0} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function maybeAppendChromaBanner(root) {
+    const cfg = state.current?.config;
+    if (!cfg || cfg.renderer?.type !== "static_image") return;
+    const hasVideo = (state.current.assets || []).some(a => a.kind === "video");
+    if (!hasVideo) return;
+    const isZh = state.lang === "zh-CN";
+    const ban = document.createElement("div");
+    ban.className = "chroma-banner";
+    ban.innerHTML = `<span>${isZh ? "检测到视频素材，是否切换为绿幕抠像？" : "Video uploaded; switch renderer to chroma_video?"}</span>
+      <button type="button" class="btn btn-ghost calm-ctl" style="height:24px;padding:0 8px;font-size:11px">${isZh ? "切换" : "Switch"}</button>`;
+    ban.querySelector("button").onclick = () => {
+      cfg.renderer.type = "chroma_video";
+      scheduleSave(true);
+      renderInspector();
+    };
+    root.appendChild(ban);
   }
 
   function makeAdvancedAccordion(key, buildFn) {
@@ -994,10 +1525,52 @@
         <label class="field"><span>${isZh ? "作者" : "Author"}</span><input type="text" id="fMetaAuthor" value="${esc(c.meta.author || "")}"/></label>
       </div>
       <div class="row-2">
-        <label class="field"><span>${isZh ? "画布宽度 (px)" : "Canvas Width"}</span><input type="number" class="font-code" id="fCanW" value="${c.canvas.width || 240}"/></label>
-        <label class="field"><span>${isZh ? "画布高度 (px)" : "Canvas Height"}</span><input type="number" class="font-code" id="fCanH" value="${c.canvas.height || 430}"/></label>
+        <label class="field"><span>${isZh ? "画布宽度 (px)" : "Canvas Width"}</span><input type="number" class="font-code" id="fCanW" min="160" max="600" value="${c.canvas.width || 240}"/></label>
+        <label class="field"><span>${isZh ? "画布高度 (px)" : "Canvas Height"}</span><input type="number" class="font-code" id="fCanH" min="200" max="760" value="${c.canvas.height || 430}"/></label>
+      </div>
+      <div class="preset-pills" id="canvasPresetPills">
+        <button type="button" class="preset-pill" data-pw="190" data-ph="340">S · 190×340</button>
+        <button type="button" class="preset-pill" data-pw="240" data-ph="430">M · 240×430</button>
+        <button type="button" class="preset-pill" data-pw="300" data-ph="535">L · 300×535</button>
+        <button type="button" class="preset-pill" data-pw="300" data-ph="430">${isZh ? "宽幅" : "Wide"} · 300×430</button>
+      </div>
+      <div class="framing-row">
+        <label class="field"><span>${isZh ? "角色缩放" : "Scale"}</span><input type="number" class="font-code" id="fContentScale" step="0.02" min="0.35" max="2.5" value="${(Number(c.canvas.contentScale) || 1.0).toFixed(2)}"/></label>
+        <label class="field"><span>${isZh ? "中心 X" : "Offset X"}</span><input type="number" class="font-code" id="fOffX" step="0.01" min="-0.6" max="0.6" value="${(Number(c.canvas.contentOffsetX) || 0).toFixed(2)}"/></label>
+        <label class="field"><span>${isZh ? "中心 Y" : "Offset Y"}</span><input type="number" class="font-code" id="fOffY" step="0.01" min="-0.6" max="0.6" value="${(Number(c.canvas.contentOffsetY) || 0).toFixed(2)}"/></label>
+        <button type="button" class="btn btn-ghost calm-ctl" id="btnResetFraming" title="${isZh ? "重置中心与缩放" : "Reset Center & Scale"}">${isZh ? "归中" : "Reset"}</button>
       </div>`;
     root.appendChild(card1);
+    const syncPresetPills = () => {
+      const cw = Number(c.canvas.width) || 240, ch = Number(c.canvas.height) || 430;
+      card1.querySelectorAll(".preset-pill").forEach(b => {
+        b.classList.toggle("active", Number(b.dataset.pw) === cw && Number(b.dataset.ph) === ch);
+      });
+    };
+    syncPresetPills();
+    card1.querySelectorAll(".preset-pill").forEach(b => {
+      b.onclick = () => {
+        c.canvas.width = Number(b.dataset.pw);
+        c.canvas.height = Number(b.dataset.ph);
+        syncPresetsFromCanvas(c);
+        $("#fCanW").value = String(c.canvas.width);
+        $("#fCanH").value = String(c.canvas.height);
+        syncPresetPills();
+        syncCanvasSize();
+        renderOverlay();
+        scheduleSave();
+      };
+    });
+    $("#btnResetFraming").onclick = () => {
+      c.canvas.contentScale = 1.0;
+      c.canvas.contentOffsetX = 0;
+      c.canvas.contentOffsetY = 0;
+      $("#fContentScale").value = "1.00";
+      $("#fOffX").value = "0.00";
+      $("#fOffY").value = "0.00";
+      scheduleSave();
+    };
+    maybeAppendChromaBanner(root);
 
     const card2 = document.createElement("div");
     card2.className = "card";
@@ -1011,8 +1584,9 @@
 
     $("#ddRendererSlot").appendChild(createDropdown([
       { value: "chroma_video", label: isZh ? "chroma_video (绿幕抠像)" : "chroma_video (Chroma Key)" },
-      { value: "static_image", label: isZh ? "static_image (透明 PNG)" : "static_image (Alpha PNG)" }
-    ], c.renderer.type === "static_image" ? "static_image" : "chroma_video", (v) => {
+      { value: "static_image", label: isZh ? "static_image (透明 PNG)" : "static_image (Alpha PNG)" },
+      { value: "alpha_sequence", label: isZh ? "alpha_sequence (PNG 序列帧)" : "alpha_sequence (PNG Sequence)" }
+    ], ["static_image", "alpha_sequence"].includes(c.renderer.type) ? c.renderer.type : "chroma_video", (v) => {
       c.renderer.type = v;
       scheduleSave();
     }));
@@ -1059,8 +1633,11 @@
     bind("#fMetaAuthor", v => c.meta.author = v);
     bind("#fNameSelf", v => c.meta.defaultNames.self = v);
     bind("#fNameUser", v => c.meta.defaultNames.user = v);
-    bind("#fCanW", v => { c.canvas.width = Number(v) || 240; syncCanvasSize(); renderOverlay(); });
-    bind("#fCanH", v => { c.canvas.height = Number(v) || 430; syncCanvasSize(); renderOverlay(); });
+    bind("#fCanW", v => { c.canvas.width = Number(v) || 240; syncPresetsFromCanvas(c); syncPresetPills(); syncCanvasSize(); renderOverlay(); });
+    bind("#fCanH", v => { c.canvas.height = Number(v) || 430; syncPresetsFromCanvas(c); syncPresetPills(); syncCanvasSize(); renderOverlay(); });
+    bind("#fContentScale", v => { c.canvas.contentScale = Math.max(0.35, Math.min(2.5, Number(v) || 1.0)); });
+    bind("#fOffX", v => { c.canvas.contentOffsetX = Math.max(-0.6, Math.min(0.6, Number(v) || 0)); });
+    bind("#fOffY", v => { c.canvas.contentOffsetY = Math.max(-0.6, Math.min(0.6, Number(v) || 0)); });
   }
 
   function renderStateInspector(root, stKey) {
@@ -1099,14 +1676,15 @@
     primaryCard.className = "card";
     primaryCard.innerHTML = `<div class="card-head">${isZh ? "基础媒体配置" : "Primary Media"}</div>`;
     if (stKey === "done") {
-      primaryCard.appendChild(makeAssetPicker(isZh ? "完工动画 (once)" : "One-shot Clip (once)", ["video"], slot.once?.src || "",
+      primaryCard.appendChild(makeAssetPicker(isZh ? "完工动画 (once)" : "One-shot Clip (once)", ["video", "sequence"], slot.once?.src || "",
         (v) => setClip("once", v)));
     }
-    primaryCard.appendChild(makeAssetPicker(isZh ? "主循环视频 (loop)" : "Loop Video (loop)", ["video"], slot.loop?.src || "",
+    primaryCard.appendChild(makeAssetPicker(isZh ? "主循环视频 / 序列帧 (loop)" : "Loop Video / Sequence", ["video", "sequence"], slot.loop?.src || "",
       (v) => setClip("loop", v)));
     primaryCard.appendChild(makeAssetPicker(isZh ? "兜底静图 / 透明 PNG" : "Fallback Image (PNG/JPG)", ["image"], slot.fallbackImage || "",
       (v) => { slot.fallbackImage = v; }));
     root.appendChild(primaryCard);
+    maybeAppendChromaBanner(root);
 
     root.appendChild(makeAdvancedAccordion("state:" + stKey, (adv) => {
       const mainRef = stKey === "done" && slot.once?.src ? slot.once : slot.loop;
@@ -1123,9 +1701,9 @@
       spRow.querySelector("#stLoopE").oninput = (e) => { if (slot[refName]) { slot[refName].loopEndMs = Number(e.target.value) || 0; scheduleSave(); } };
 
       if (stKey !== "idle") {
-        adv.appendChild(makeAssetPicker("enter_from_idle", ["video"], slot.enterFromIdle?.src || "",
+        adv.appendChild(makeAssetPicker("enter_from_idle", ["video", "sequence"], slot.enterFromIdle?.src || "",
           (v) => setClip("enterFromIdle", v), true, slot.enterFromIdle?.speed || 1.25, (sp) => { if (slot.enterFromIdle) slot.enterFromIdle.speed = sp; }));
-        adv.appendChild(makeAssetPicker("exit_to_idle", ["video"], slot.exitToIdle?.src || "",
+        adv.appendChild(makeAssetPicker("exit_to_idle", ["video", "sequence"], slot.exitToIdle?.src || "",
           (v) => setClip("exitToIdle", v), true, slot.exitToIdle?.speed || 1.25, (sp) => { if (slot.exitToIdle) slot.exitToIdle.speed = sp; }));
       }
     }));
@@ -1141,9 +1719,9 @@
     const stCard = document.createElement("div");
     stCard.className = "card";
     stCard.innerHTML = `<div class="card-head"><label class="inline-check"><input type="checkbox" id="chkStroll" ${b.stroll.enabled !== false ? "checked" : ""}/> ${isZh ? "启用桌面遛弯 (stroll)" : "Enable Desktop Stroll"}</label></div>`;
-    stCard.appendChild(makeAssetPicker("walk", ["video"], b.stroll.walk?.src || "",
+    stCard.appendChild(makeAssetPicker("walk", ["video", "sequence"], b.stroll.walk?.src || "",
       (v) => b.stroll.walk = v ? { ...(b.stroll.walk || {}), src: v, speed: b.stroll.walk?.speed || 1.0 } : null));
-    stCard.appendChild(makeAssetPicker("stop", ["video"], b.stroll.stop?.src || "",
+    stCard.appendChild(makeAssetPicker("stop", ["video", "sequence"], b.stroll.stop?.src || "",
       (v) => b.stroll.stop = v ? { ...(b.stroll.stop || {}), src: v, speed: b.stroll.stop?.speed || 1.0 } : null));
     root.appendChild(stCard);
     $("#chkStroll").onchange = (e) => { b.stroll.enabled = e.target.checked; scheduleSave(); };
@@ -1156,12 +1734,12 @@
       <label class="inline-check"><input type="checkbox" id="chkPeek" ${b.peek.enabled !== false ? "checked" : ""}/> ${isZh ? "启用趴窗 / 趴屏边 / 趴任务栏" : "Enable Window / Edge Peeks"}</label>
       <button type="button" class="mini-add calm-ctl" id="btnAddMood">＋</button>
     </div>`;
-    pkCard.appendChild(makeAssetPicker("window_top", ["video"], b.peek.windowTop?.src || "",
+    pkCard.appendChild(makeAssetPicker("window_top", ["video", "sequence"], b.peek.windowTop?.src || "",
       (v) => b.peek.windowTop = v ? { src: v, speed: 1.0 } : null));
-    pkCard.appendChild(makeAssetPicker("bottom", ["video"], b.peek.bottom?.src || "",
+    pkCard.appendChild(makeAssetPicker("bottom", ["video", "sequence"], b.peek.bottom?.src || "",
       (v) => b.peek.bottom = v ? { src: v, speed: 1.0 } : null));
     b.peek.sideMoods.forEach((m, idx) => {
-      pkCard.appendChild(makeAssetPicker(`side_moods #${idx + 1}`, ["video"], m.src || "",
+      pkCard.appendChild(makeAssetPicker(`side_moods #${idx + 1}`, ["video", "sequence"], m.src || "",
         (v) => { if (!v) b.peek.sideMoods.splice(idx, 1); else b.peek.sideMoods[idx] = { src: v, speed: m.speed || 1.0 }; renderInspector(); }));
     });
     root.appendChild(pkCard);
@@ -1173,10 +1751,25 @@
         <label class="field"><span>Walk Speed</span><input type="number" class="font-code" id="stSp" step="0.05" value="${b.stroll.walk?.speed || 1.0}"/></label>
         <label class="field"><span>Loop End ms</span><input type="number" class="font-code" id="stLE" step="10" value="${b.stroll.walk?.loopEndMs || 0}"/></label>
         <label class="field"><span>Stop Speed</span><input type="number" class="font-code" id="stStopSp" step="0.05" value="${b.stroll.stop?.speed || 1.0}"/></label>
+      </div>
+      <div style="display:flex;justify-content:flex-end">
+        <button type="button" class="btn calm-ctl" id="btnTestWalkSeam">${isZh ? "测试循环末段衔接" : "Preview Loop Seam"}</button>
       </div>`;
       adv.querySelector("#stSp").oninput = (e) => { if (b.stroll.walk) { b.stroll.walk.speed = Number(e.target.value) || 1.0; scheduleSave(); } };
       adv.querySelector("#stLE").oninput = (e) => { if (b.stroll.walk) { b.stroll.walk.loopEndMs = Number(e.target.value) || 0; scheduleSave(); } };
       adv.querySelector("#stStopSp").oninput = (e) => { if (b.stroll.stop) { b.stroll.stop.speed = Number(e.target.value) || 1.0; scheduleSave(); } };
+      adv.querySelector("#btnTestWalkSeam").onclick = () => {
+        if (!b.stroll.walk?.src) return;
+        const ls = b.stroll.walk.loopStartMs || 0;
+        const le = b.stroll.walk.loopEndMs || 0;
+        setPreviewMedia(b.stroll.walk.src, {
+          speed: b.stroll.walk.speed || 1.0,
+          loopStartMs: ls,
+          loopEndMs: le,
+          startAtMs: le > ls ? Math.max(ls, le - 850) : ls,
+          forceRestart: true
+        });
+      };
     }));
   }
 
@@ -1193,16 +1786,31 @@
 
     const listCard = document.createElement("div");
     listCard.className = "card";
-    listCard.innerHTML = `<div class="card-head"><span>${isZh ? "热区列表" : "Zones"}</span><button type="button" class="btn calm-ctl" id="btnAddHB">＋</button></div>`;
+    listCard.innerHTML = `<div class="card-head">
+      <span>${isZh ? "热区列表" : "Zones"}</span>
+      <span style="display:inline-flex;gap:5px">
+        <button type="button" class="btn calm-ctl" id="btnAddHB">＋ Rect</button>
+        <button type="button" class="btn calm-ctl" id="btnAddPolyHB">＋ Poly</button>
+      </span>
+    </div>`;
 
     hbs.forEach((hb, idx) => {
       const el = document.createElement("div");
       el.className = `hitbox-item ${idx === state.selectedHitbox ? "selected" : ""}`;
+      const isPoly = hb.shape === "polygon";
       const uv = hb.uv || [0.3, 0.2, 0.7, 0.4];
+      const metaLbl = isPoly
+        ? `${hb.points?.length || 0} pts`
+        : `[${uv.map(n => Number(n).toFixed(2)).join(", ")}]`;
       el.innerHTML = `<div class="card-head">
-          <input type="text" class="compact-input hb-id" value="${esc(hb.id)}" style="width:124px"/>
-          <span class="font-code" style="font-size:10.5px;color:var(--text-secondary)">[${uv.map(n => Number(n).toFixed(2)).join(", ")}]</span>
-          <button type="button" class="btn btn-danger hb-del" style="height:26px;padding:0 8px">✕</button>
+          <input type="text" class="compact-input hb-id" value="${esc(hb.id)}" style="width:96px"/>
+          <span class="font-code" style="font-size:10.5px;color:var(--text-secondary)">${metaLbl}</span>
+          <span style="display:inline-flex;gap:4px">
+            <button type="button" class="btn calm-ctl hb-shape" style="height:26px;padding:0 7px;font-size:10.5px" title="Toggle rect/polygon">${isPoly ? "Poly" : "Rect"}</button>
+            ${isPoly ? `<button type="button" class="btn calm-ctl hb-pt-add" style="height:26px;padding:0 7px;font-size:10.5px" title="${isZh ? "增加顶点" : "Add vertex"}">+Pt</button>` : ""}
+            <button type="button" class="icon-btn calm-ctl hb-test" title="${isZh ? "试播" : "Test"}">${ICON_PLAY}</button>
+            <button type="button" class="btn btn-danger hb-del" style="height:28px;padding:0 8px">✕</button>
+          </span>
         </div>`;
       el.onclick = (e) => {
         if (e.target.closest("input,button,.studio-dropdown")) return;
@@ -1212,18 +1820,51 @@
         renderOverlay();
       };
       el.querySelector(".hb-id").oninput = (e) => { hb.id = e.target.value.trim(); scheduleSave(); renderOverlay(); };
+      el.querySelector(".hb-shape").onclick = () => {
+        if (hb.shape === "polygon") {
+          const pts = hb.points || [[0.3, 0.2], [0.7, 0.2], [0.7, 0.4], [0.3, 0.4]];
+          const us = pts.map(p => p[0]), vs = pts.map(p => p[1]);
+          hb.shape = "rect";
+          hb.uv = [round3(Math.min(...us)), round3(Math.min(...vs)), round3(Math.max(...us)), round3(Math.max(...vs))];
+          delete hb.points;
+        } else {
+          const [u0, v0, u1, v1] = hb.uv || [0.3, 0.2, 0.7, 0.4];
+          hb.shape = "polygon";
+          hb.points = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+          delete hb.uv;
+        }
+        state.selectedHitbox = idx;
+        scheduleSave(); renderInspector(); renderOverlay();
+      };
+      const addPtBtn = el.querySelector(".hb-pt-add");
+      if (addPtBtn) {
+        addPtBtn.onclick = () => {
+          hb.points = hb.points || [[0.3, 0.2], [0.7, 0.2], [0.5, 0.4]];
+          const last = hb.points[hb.points.length - 1], first = hb.points[0];
+          hb.points.push([round3((last[0] + first[0]) / 2), round3((last[1] + first[1]) / 2)]);
+          state.selectedHitbox = idx;
+          scheduleSave(); renderInspector(); renderOverlay();
+        };
+      }
+      el.querySelector(".hb-test").onclick = () => { state.selectedHitbox = idx; playHitboxTest(hb); renderOverlay(); };
       el.querySelector(".hb-del").onclick = () => {
         hbs.splice(idx, 1);
         state.selectedHitbox = Math.min(state.selectedHitbox, hbs.length - 1);
         scheduleSave(); renderValidationDock(); renderInspector(); renderOverlay();
       };
-      el.appendChild(makeAssetPicker("clip", ["video"], hb.clip?.src || "",
+      el.appendChild(makeAssetPicker("clip", ["video", "sequence"], hb.clip?.src || "",
         (v) => hb.clip = v ? { src: v, speed: 1.0 } : null));
       listCard.appendChild(el);
     });
     root.appendChild(listCard);
     $("#btnAddHB").onclick = () => {
       hbs.push({ id: `zone_${hbs.length + 1}`, shape: "rect", uv: [0.30, 0.20, 0.70, 0.40] });
+      state.selectedHitbox = hbs.length - 1;
+      setToolMode("hitbox");
+      scheduleSave(); renderValidationDock(); renderInspector(); renderOverlay();
+    };
+    $("#btnAddPolyHB").onclick = () => {
+      hbs.push({ id: `poly_${hbs.length + 1}`, shape: "polygon", points: [[0.36, 0.18], [0.64, 0.18], [0.58, 0.34], [0.42, 0.34]] });
       state.selectedHitbox = hbs.length - 1;
       setToolMode("hitbox");
       scheduleSave(); renderValidationDock(); renderInspector(); renderOverlay();
@@ -1244,12 +1885,47 @@
   function renderAnchorsInspector(root) {
     const a = state.current.config.anchors;
     const isZh = state.lang === "zh-CN";
+    a.sideOffsetPx = Math.trunc(Number(a.sideOffsetPx) || 0);
+    a.windowTopOffsetPx = Math.trunc(Number(a.windowTopOffsetPx) || 0);
+    a.taskbarOffsetPx = Math.trunc(Number(a.taskbarOffsetPx) || 0);
+
     root.innerHTML = `<div class="insp-header"><h2 class="insp-title">${t("tab.anchors")}</h2>
-      <p class="insp-desc">${isZh ? "拖动中间画布彩色虚线微调贴边位置；桌面热推预览实时生效。" : "Drag colored dashed lines on canvas to align window-top, taskbar & edge peeks."}</p></div>`;
+      <p class="insp-desc">${isZh ? "拖动中间画布彩色虚线微调角色包基准贴边位置；运行时的本机像素偏移请直接在桌面右键 → 设置中调整。" : "Drag colored dashed lines on canvas for pack defaults; end-user machine pixel offsets live in Runtime Settings."}</p></div>`;
+
+    const clampPx = (v) => Math.max(-200, Math.min(200, Math.trunc(Number(v) || 0)));
+    const makePxNudge = (label, hint, initialVal, onChange) => {
+      const box = document.createElement("div");
+      box.className = "nudge-field";
+      box.innerHTML = `
+        <div class="nudge-head">
+          <span class="nudge-title">${esc(label)}</span>
+          <span class="nudge-hint">${esc(hint)}</span>
+        </div>
+        <div class="nudge-row">
+          <button type="button" class="btn calm-ctl" data-delta="-5">-5</button>
+          <button type="button" class="btn calm-ctl" data-delta="-1">-1</button>
+          <input type="number" class="font-code" step="1" min="-200" max="200" value="${clampPx(initialVal)}"/>
+          <button type="button" class="btn calm-ctl" data-delta="1">+1</button>
+          <button type="button" class="btn calm-ctl" data-delta="5">+5</button>
+        </div>`;
+      const inp = box.querySelector("input");
+      const applyVal = (next) => {
+        const v = clampPx(next);
+        inp.value = String(v);
+        onChange(v);
+      };
+      inp.oninput = () => applyVal(inp.value);
+      box.querySelectorAll("[data-delta]").forEach(btn => {
+        btn.onclick = () => applyVal((Number(inp.value) || 0) + Number(btn.dataset.delta));
+      });
+      box.setVal = (v) => { inp.value = String(clampPx(v)); };
+      return box;
+    };
 
     const card = document.createElement("div");
     card.className = "card";
     card.innerHTML = `
+      <div class="card-head"><span>${isZh ? "基准比例红线 (0.0 ~ 1.0)" : "Base Normalized Anchors"}</span></div>
       <label class="field"><span>window_top_ledge</span><input type="number" class="font-code" step="0.002" min="0.1" max="0.9" id="aLedge" value="${a.windowTopLedge}"/></label>
       <label class="field"><span>window_top_head</span><input type="number" class="font-code" step="0.002" min="0.05" max="0.8" id="aHead" value="${a.windowTopHead}"/></label>
       <label class="field"><span>taskbar_offset</span><input type="number" class="font-code" step="0.002" min="0.3" max="1.0" id="aTaskbar" value="${a.taskbarOffset}"/></label>
@@ -1261,13 +1937,76 @@
     bind("#aHead", "windowTopHead");
     bind("#aTaskbar", "taskbarOffset");
     bind("#aSide", "sideInset");
+
+    root.appendChild(makeAdvancedAccordion("anchors:packpx", (adv) => {
+      const pkSideCtl = makePxNudge(
+        "side_offset_px",
+        isZh ? "正值贴边 · 自动镜像 ±" : "+ into edge · mirrored L/R",
+        a.sideOffsetPx,
+        (v) => { a.sideOffsetPx = v; scheduleSave(); }
+      );
+      const pkTopCtl = makePxNudge(
+        "window_top_offset_px",
+        isZh ? "+ 向下 · - 向上" : "+ down · - up",
+        a.windowTopOffsetPx,
+        (v) => { a.windowTopOffsetPx = v; scheduleSave(); }
+      );
+      const pkBarCtl = makePxNudge(
+        "taskbar_offset_px",
+        isZh ? "+ 向下 · - 向上" : "+ down · - up",
+        a.taskbarOffsetPx,
+        (v) => { a.taskbarOffsetPx = v; scheduleSave(); }
+      );
+      adv.append(pkSideCtl, pkTopCtl, pkBarCtl);
+    }));
   }
 
   function renderDialoguesInspector(root) {
-    const d = state.current.dialogues;
+    const d = activeDialogueConfig() || state.current.dialogues;
+    d.states = d.states || {};
+    d.touch = d.touch || {};
+    d.workingThoughts = d.workingThoughts || [];
     const isZh = state.lang === "zh-CN";
     root.innerHTML = `<div class="insp-header"><h2 class="insp-title">${t("tab.dialogues")}</h2>
-      <p class="insp-desc">${isZh ? "可配 0 条或任意多条台词与语音；无需语音可留空。" : "Author 0..N state dialogues & audio lines; audio is optional."}</p></div>`;
+      <p class="insp-desc">${isZh ? "支持默认 dialogues.toml 与多语言覆盖 (dialogues.<lang>.toml)；无需语音可留空。" : "Supports dialogues.toml plus per-locale overrides (dialogues.<lang>.toml)."}</p></div>`;
+
+    const locs = state.current.localeDialogues || {};
+    const langBar = document.createElement("div");
+    langBar.className = "card";
+    const locOpts = [{ value: "", label: isZh ? "默认 (dialogues.toml)" : "Default (dialogues.toml)" }];
+    for (const tag of Object.keys(locs).sort()) {
+      locOpts.push({ value: tag, label: `dialogues.${tag}.toml` });
+    }
+    langBar.innerHTML = `<div class="card-head">
+      <span>${isZh ? "当前语言台词文件" : "Locale Manifest"}</span>
+      <span style="display:inline-flex;gap:5px">
+        <button type="button" class="btn calm-ctl" id="btnAddDlgLang" style="height:26px;padding:0 8px;font-size:11px">＋ ${isZh ? "新增语言" : "Add Locale"}</button>
+        ${state.dlgLocale ? `<button type="button" class="btn btn-danger" id="btnDelDlgLang" style="height:26px;padding:0 8px;font-size:11px">✕</button>` : ""}
+      </span>
+    </div>
+    <div id="ddDlgLocaleSlot"></div>`;
+    root.appendChild(langBar);
+    langBar.querySelector("#ddDlgLocaleSlot").appendChild(createDropdown(locOpts, state.dlgLocale || "", (v) => {
+      state.dlgLocale = v;
+      renderInspector();
+    }));
+    langBar.querySelector("#btnAddDlgLang").onclick = () => {
+      const next = Object.keys(locs).includes("en") ? "ja" : "en";
+      locs[next] = { lang: next, subProbability: 0.10, states: {}, touch: {}, workingThoughts: [] };
+      state.current.localeDialogues = locs;
+      state.dlgLocale = next;
+      scheduleSave(true);
+      renderInspector();
+    };
+    const delLoc = langBar.querySelector("#btnDelDlgLang");
+    if (delLoc) {
+      delLoc.onclick = () => {
+        delete locs[state.dlgLocale];
+        state.dlgLocale = "";
+        scheduleSave(true);
+        renderInspector();
+      };
+    }
 
     const addSection = (title, list, onCreate) => {
       const card = document.createElement("div");
@@ -1304,8 +2043,15 @@
       adv.querySelector("#fDlgLang").oninput = (e) => { d.lang = e.target.value.trim(); scheduleSave(); };
       adv.querySelector("#fSubProb").oninput = (e) => { d.subProbability = Number(e.target.value) || 0; scheduleSave(); };
       addSection("working_thoughts", d.workingThoughts, () => d.workingThoughts.push({ text: "" }));
+      d.peek = d.peek || {};
+      for (const pkKey of ["side", "window_top", "bottom"]) {
+        d.peek[pkKey] = d.peek[pkKey] || [];
+        addSection(`peek.${pkKey}`, d.peek[pkKey], () => d.peek[pkKey].push({ text: "" }));
+      }
+      const seenTouch = new Set();
       for (const hb of (state.current.config.hitboxes || [])) {
-        if (!hb.id) continue;
+        if (!hb.id || seenTouch.has(hb.id)) continue;
+        seenTouch.add(hb.id);
         d.touch[hb.id] = d.touch[hb.id] || [];
         addSection(`touch.${hb.id}`, d.touch[hb.id], () => d.touch[hb.id].push({ text: "" }));
       }
@@ -1335,23 +2081,71 @@
     dz.addEventListener("drop", (e) => { e.preventDefault(); dz.classList.remove("dragover"); handleFiles(e.dataTransfer.files); });
     root.appendChild(dz);
 
+    const seqCard = document.createElement("div");
+    seqCard.className = "card";
+    seqCard.innerHTML = `<div class="card-head"><span>${isZh ? "alpha_sequence 透明序列帧" : "PNG Frame Sequence"}</span>
+      <button type="button" class="btn calm-ctl" id="btnUploadSeq" style="height:26px;padding:0 9px;font-size:11px">${isZh ? "选择多张 PNG" : "Upload PNGs"}</button></div>
+      <input type="text" class="compact-input" id="seqNameInput" placeholder="${isZh ? "序列名 (如 idle_seq)" : "Sequence name (e.g. idle_seq)"}"/>
+      <input type="file" id="seqFilesInput" multiple accept=".png,.jpg,.jpeg,.webp" style="display:none"/>`;
+    root.appendChild(seqCard);
+    const seqIn = seqCard.querySelector("#seqFilesInput");
+    seqCard.querySelector("#btnUploadSeq").onclick = () => seqIn.click();
+    seqIn.onchange = async () => {
+      const files = [...(seqIn.files || [])];
+      if (!files.length) return;
+      const fd = new FormData();
+      const seqName = seqCard.querySelector("#seqNameInput").value.trim() || `seq_${Date.now() % 10000}`;
+      fd.append("name", seqName);
+      for (const f of files) fd.append("frames", f);
+      try {
+        await api(`/studio/api/projects/${encodeURIComponent(state.current.id)}/assets/sequence`, { method: "POST", body: fd });
+        await openProject(state.current.id);
+        toast(isZh ? `已创建序列帧 ${seqName}` : `Uploaded sequence ${seqName}`);
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    };
+
+    const used = usedAssetPaths();
     const list = document.createElement("div");
     list.className = "asset-list";
     for (const a of state.current.assets) {
+      const inUse = used.has(a.path);
       const row = document.createElement("div");
       row.className = "asset-row";
       row.innerHTML = `<span class="asset-name" title="${esc(a.path)}">${esc(a.name)}</span>
-        <div style="display:flex;align-items:center;gap:6px">
+        <div class="asset-meta-right">
+          <span class="asset-size">${formatBytes(a.sizeBytes)}</span>
+          <span class="asset-use ${inUse ? "used" : "unused"}">${inUse ? (isZh ? "在用" : "Used") : (isZh ? "未用" : "Unused")}</span>
           <span class="asset-tag">${a.kind}</span>
-          <button type="button" class="icon-btn calm-ctl">${a.kind === "audio" ? ICON_PLAY : ICON_EYE}</button>
+          <button type="button" class="icon-btn calm-ctl act-pv">${a.kind === "audio" ? ICON_PLAY : ICON_EYE}</button>
+          <button type="button" class="icon-btn calm-ctl act-del" title="${isZh ? "删除素材" : "Delete"}">${ICON_DEL}</button>
         </div>`;
-      row.querySelector("button").onclick = () => {
+      row.querySelector(".act-pv").onclick = () => {
         if (a.kind === "audio") { audioEl.src = mediaURL(a.path); audioEl.play().catch(() => {}); }
-        else setPreviewMedia(a.path);
+        else setPreviewMedia(a.path, { forceRestart: true });
+      };
+      row.querySelector(".act-del").onclick = async () => {
+        try {
+          const updated = await api(`/studio/api/projects/${encodeURIComponent(state.current.id)}/assets/delete`, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ path: a.path })
+          });
+          ensureDefaults(updated);
+          state.current = updated;
+          if (state.previewMediaPath === a.path) selectPreviewForCurrentTab();
+          renderValidationDock();
+          renderNavigation();
+          renderInspector();
+          toast(isZh ? `已移除 ${a.name}` : `Deleted ${a.name}`);
+        } catch (err) {
+          toast(err.message, "err");
+        }
       };
       list.appendChild(row);
     }
     root.appendChild(list);
+    maybeAppendChromaBanner(root);
   }
 
   function esc(s) {
@@ -1364,6 +2158,11 @@
 
     applyTheme(state.theme);
     applyLang(state.lang);
+
+    const savedW = Number(localStorage.getItem("aaf-studio-insp-w"));
+    if (savedW >= 300 && savedW <= 540) {
+      document.documentElement.style.setProperty("--inspector-w", savedW + "px");
+    }
 
     document.querySelectorAll("#themeSwitch .seg").forEach(b => { b.onclick = () => applyTheme(b.dataset.themeVal); });
     document.querySelectorAll("#langSwitch .seg").forEach(b => { b.onclick = () => applyLang(b.dataset.langVal); });
@@ -1407,14 +2206,61 @@
       if (!resizing) return;
       resizing = false;
       handle.setAttribute("data-dragging", "false");
+      const cur = parseInt(getComputedStyle(document.documentElement).getPropertyValue("--inspector-w"), 10);
+      if (cur >= 300 && cur <= 540) localStorage.setItem("aaf-studio-insp-w", String(cur));
+    });
+
+    $("#btnVideoPlayPause").onclick = () => {
+      if (state.previewKind !== "video") return;
+      if (srcVideo.paused) srcVideo.play().catch(() => {});
+      else srcVideo.pause();
+      updateVideoHud();
+    };
+
+    const pointInPoly = (u, v, pts) => {
+      if (!pts || pts.length < 3) return false;
+      let inside = false;
+      for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+        const xi = pts[i][0], yi = pts[i][1], xj = pts[j][0], yj = pts[j][1];
+        if (((yi > v) !== (yj > v)) && (u < (xj - xi) * (v - yi) / ((yj - yi) || 1e-9) + xi)) inside = !inside;
+      }
+      return inside;
+    };
+
+    $("#canvasFrame").addEventListener("click", (ev) => {
+      if (!state.current || state.toolMode !== "preview") return;
+      const hbs = state.current.config.hitboxes || [];
+      if (!hbs.length) return;
+      const rect = $("#canvasFrame").getBoundingClientRect();
+      const H = rect.height;
+      const canvasTop = H * 0.08;
+      const canvasH = Math.max(1, H - canvasTop);
+      const u = (ev.clientX - rect.left) / rect.width;
+      const v = (ev.clientY - rect.top - canvasTop) / canvasH;
+      const hit = hbs.find(h => h.shape === "polygon"
+        ? pointInPoly(u, v, h.points)
+        : (h.uv && u >= h.uv[0] && u <= h.uv[2] && v >= h.uv[1] && v <= h.uv[3]));
+      if (hit) playHitboxTest(hit);
     });
 
     document.querySelectorAll(".sim-btn[data-sim]").forEach(btn => {
       btn.onclick = async () => {
         const st = btn.dataset.sim;
-        const m = firstMediaOfState(st);
-        if (m) setPreviewMedia(m);
+        const m = clipMetaForState(st);
+        const fallback = clipMetaForState("idle");
+        if (m.src) setPreviewMedia(m.src, { ...m, forceRestart: true });
+        else if (fallback.src) setPreviewMedia(fallback.src, fallback);
         document.querySelectorAll(".sim-btn[data-sim]").forEach(b => b.classList.toggle("active", b === btn));
+
+        const dlg = pickDialogueForState(st);
+        const speaker = state.current.config.meta?.defaultNames?.self || state.current.config.meta?.name || "Avatar";
+        const tone = st === "error" ? "error" : st === "asking" ? "asking" : "normal";
+        if (dlg?.text) showSimBubble(speaker, dlg.text, tone);
+        else showSimBubble(`${speaker} · ${st.toUpperCase()}`, state.lang === "zh-CN" ? `模拟进入 ${st} 状态` : `Simulated state: ${st}`, tone);
+        if (dlg?.audio) {
+          audioEl.src = mediaURL(dlg.audio);
+          audioEl.play().catch(() => {});
+        }
         try {
           await api(`/studio/api/projects/${encodeURIComponent(state.current.id)}/simulate`, {
             method: "POST", headers: { "Content-Type": "application/json" },
@@ -1424,15 +2270,54 @@
       };
     });
 
-    $("#btnAddCustomState").onclick = () => {
-      const name = prompt(state.lang === "zh-CN" ? "输入自定义扩展状态名（英文小写）：" : "Custom state key (lowercase):");
-      if (!name) return;
-      const key = name.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
-      if (!key) return;
+    $("#btnSimMultiAgent").onclick = async () => {
+      const m = clipMetaForState("working");
+      if (m.src) setPreviewMedia(m.src, m);
+      showSimBubble("Multi-Agent · 3 Active", "AG (Working) · Codex (Done) · DSH (Asking)", "asking");
+      try {
+        await api(`/studio/api/projects/${encodeURIComponent(state.current.id)}/simulate`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ multiAgent: true })
+        });
+      } catch {}
+    };
+
+    const submitCustomState = () => {
+      const inp = $("#customStateKey");
+      const key = (inp.value || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
+      if (!key) return toast(state.lang === "zh-CN" ? "请输入有效英文状态名" : "Enter a valid lowercase key", "err");
       state.current.config.states[key] = state.current.config.states[key] || {};
+      inp.value = "";
+      $("#modalCustomState").classList.add("hidden");
       scheduleSave();
       switchTab("state:" + key);
     };
+    $("#btnAddCustomState").onclick = () => {
+      $("#customStateKey").value = "";
+      $("#modalCustomState").classList.remove("hidden");
+      setTimeout(() => $("#customStateKey").focus(), 30);
+    };
+    $("#btnConfirmCustomState").onclick = submitCustomState;
+    $("#customStateKey").onkeydown = (e) => { if (e.key === "Enter") submitCustomState(); };
+
+    window.addEventListener("keydown", (e) => {
+      const tag = document.activeElement?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || document.querySelector(".modal-mask:not(.hidden)")) return;
+      if (e.code === "Space" && state.previewKind === "video") {
+        e.preventDefault();
+        $("#btnVideoPlayPause").click();
+      } else if ((e.key === "Delete" || e.key === "Backspace") && state.toolMode === "hitbox" && state.selectedHitbox >= 0) {
+        const hbs = state.current?.config?.hitboxes;
+        if (hbs && hbs[state.selectedHitbox]) {
+          e.preventDefault();
+          hbs.splice(state.selectedHitbox, 1);
+          state.selectedHitbox = Math.min(state.selectedHitbox, hbs.length - 1);
+          scheduleSave(); renderValidationDock(); renderInspector(); renderOverlay();
+        }
+      } else if (e.key === "1") setToolMode("preview");
+      else if (e.key === "2") setToolMode("hitbox");
+      else if (e.key === "3") setToolMode("anchors");
+    });
 
     $("#btnPushPreview").onclick = async () => {
       await scheduleSave(true);

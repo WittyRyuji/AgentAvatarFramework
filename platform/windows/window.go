@@ -36,10 +36,12 @@ type WindowCallbacks struct {
 	OnMouseDown     func(x, y int)
 	OnMouseMove     func(x, y int)
 	OnMouseUp       func(x, y int)
+	OnMouseWheel    func(delta int, ctrlHeld bool)
 	OnCaptureLost   func()
 	OnMouseLeave    func()
 	OnRightClick    func(x, y int)
 	OnHoverCursor   func() bool
+	OnCursorKind    func() string
 	OnTrayLeftClick func()
 	OnTrayAction    func(action, value string)
 	OnShowRequest   func()
@@ -425,6 +427,7 @@ func (w *NativeWindow) showTrayMenu() {
 		cmdStateAsk  = 1032
 		cmdStateDone = 1033
 		cmdStateErr  = 1034
+		cmdSettings  = 1090
 		cmdPackBase  = 1200
 		cmdQuit      = 1999
 	)
@@ -486,6 +489,7 @@ func (w *NativeWindow) showTrayMenu() {
 	addItem(hMenu, mfPopup, testSub, "状态预览")
 
 	addSep(hMenu)
+	addItem(hMenu, mfString, cmdSettings, "设置…")
 	addItem(hMenu, mfString, cmdQuit, "退出 AAF")
 
 	cx, cy, _ := GetCursorPos()
@@ -535,6 +539,8 @@ func (w *NativeWindow) showTrayMenu() {
 		w.cb.OnTrayAction("preview_state", "error")
 	case cmd >= cmdPackBase && int(cmd-cmdPackBase) < len(ts.PackIDs):
 		w.cb.OnTrayAction("activate_pack", ts.PackIDs[int(cmd-cmdPackBase)])
+	case cmd == cmdSettings:
+		w.cb.OnTrayAction("open_settings", "")
 	case cmd == cmdQuit:
 		w.cb.OnTrayAction("quit", "")
 	}
@@ -682,6 +688,13 @@ func aafWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 				w.cb.OnMouseLeave()
 			}
 			return 0
+		case wmMouseWheel:
+			delta := int(int16((wParam >> 16) & 0xFFFF))
+			ctrlHeld := (wParam & mkControl) != 0
+			if w.cb.OnMouseWheel != nil {
+				w.cb.OnMouseWheel(delta, ctrlHeld)
+			}
+			return 0
 		case wmRButtonUp:
 			x, y := signedLoHi16(lParam)
 			if w.cb.OnRightClick != nil {
@@ -689,10 +702,20 @@ func aafWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			}
 			return 0
 		case wmSetCursor:
-			if w.cb.OnHoverCursor != nil && w.cb.OnHoverCursor() {
+			kind := ""
+			if w.cb.OnCursorKind != nil {
+				kind = w.cb.OnCursorKind()
+			} else if w.cb.OnHoverCursor != nil && w.cb.OnHoverCursor() {
+				kind = "hand"
+			}
+			switch kind {
+			case "nwse":
+				h, _, _ := procLoadCursorW.Call(0, idcSizeNWSE)
+				procSetCursor.Call(h)
+			case "hand":
 				h, _, _ := procLoadCursorW.Call(0, idcHand)
 				procSetCursor.Call(h)
-			} else {
+			default:
 				h, _, _ := procLoadCursorW.Call(0, idcArrow)
 				procSetCursor.Call(h)
 			}

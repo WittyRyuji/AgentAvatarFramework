@@ -10,7 +10,10 @@ import (
 	_ "image/png"
 	"math"
 	"os"
+	"path/filepath"
 	"runtime/debug"
+	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -387,10 +390,115 @@ func loadStaticImageFrame(path string) (*VideoFrame, error) {
 	}, nil
 }
 
+// frameSource abstracts decoded frame streams (Media Foundation MP4 or PNG/JPG alpha sequence).
+type frameSource interface {
+	Dims() (width, height, stride int, isNV12 bool, bufSize int, fps float64)
+	NextFrameInto(dst []byte) ([]byte, int64, bool, error)
+	Rewind() error
+	Close()
+}
+
+func openFrameSource(path string) (frameSource, error) {
+	if st, err := os.Stat(path); err == nil && st.IsDir() {
+		return openSequenceReader(path)
+	}
+	return openMFVideoReader(path)
+}
+
+func (r *MFVideoReader) Dims() (int, int, int, bool, int, float64) {
+	return r.width, r.height, r.stride, r.isNV12, len(r.buf), r.fps
+}
+
+// sequenceReader streams a sorted directory of PNG/JPG images as a 24 FPS alpha-sequence animation.
+type sequenceReader struct {
+	files  []string
+	cache  [][]byte
+	idx    int
+	width  int
+	height int
+	stride int
+	fps    float64
+	buf    []byte
+}
+
+func openSequenceReader(dir string) (*sequenceReader, error) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for _, ent := range ents {
+		if ent.IsDir() {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(ent.Name()))
+		if ext == ".png" || ext == ".jpg" || ext == ".jpeg" {
+			files = append(files, filepath.Join(dir, ent.Name()))
+		}
+	}
+	sort.Strings(files)
+	if len(files) == 0 {
+		return nil, fmt.Errorf("alpha_sequence directory %q has no PNG/JPG frames", dir)
+	}
+	first, err := loadStaticImageFrame(files[0])
+	if err != nil {
+		return nil, err
+	}
+	sr := &sequenceReader{
+		files:  files,
+		cache:  make([][]byte, len(files)),
+		width:  first.Width,
+		height: first.Height,
+		stride: first.Stride,
+		fps:    24.0,
+		buf:    make([]byte, len(first.Data)),
+	}
+	sr.cache[0] = first.Data
+	return sr, nil
+}
+
+func (s *sequenceReader) Dims() (int, int, int, bool, int, float64) {
+	return s.width, s.height, s.stride, false, len(s.buf), s.fps
+}
+
+func (s *sequenceReader) Close() {
+	s.cache = nil
+	s.buf = nil
+}
+
+func (s *sequenceReader) Rewind() error {
+	s.idx = 0
+	return nil
+}
+
+func (s *sequenceReader) NextFrameInto(dst []byte) ([]byte, int64, bool, error) {
+	if len(s.files) == 0 || s.idx >= len(s.files) {
+		return nil, int64(float64(s.idx) * float64(time.Second) / s.fps), true, nil
+	}
+	data := s.cache[s.idx]
+	if data == nil {
+		fr, err := loadStaticImageFrame(s.files[s.idx])
+		if err != nil {
+			return nil, 0, false, err
+		}
+		data = fr.Data
+		if len(s.files) <= 120 {
+			s.cache[s.idx] = data
+		}
+	}
+	if len(dst) < len(data) {
+		dst = make([]byte, len(data))
+	}
+	copy(dst, data)
+	tsNs := int64(float64(s.idx) * float64(time.Second) / s.fps)
+	s.idx++
+	return dst[:len(data)], tsNs, false, nil
+}
+
 type videoSlot struct {
 	clipKey     string
 	path        string
-	reader      *MFVideoReader
+	reader      frameSource
 	frame       VideoFrame
 	hasFrame    bool
 	keyEnabled  bool
@@ -420,7 +528,7 @@ func (s *videoSlot) rewindLoop() (int64, bool) {
 		if s.path != "" {
 			s.reader.Close()
 			s.reader = nil
-			if rd, openErr := openMFVideoReader(s.path); openErr == nil {
+			if rd, openErr := openFrameSource(s.path); openErr == nil {
 				s.reader = rd
 			} else {
 				return 0, false
@@ -432,13 +540,14 @@ func (s *videoSlot) rewindLoop() (int64, bool) {
 	// Advance past Rewind latency so timestamps after loop wrap stay lock-stepped without burst catch-up.
 	baseStart := time.Now()
 	if s.loopStartNs > 0 {
+		rw, rh, rstride, rnv12, rbufLen, _ := s.reader.Dims()
 		sp := s.speed
 		if sp <= 0.1 {
 			sp = 1.0
 		}
 		for i := 0; i < 64; i++ {
-			if len(s.frame.Data) != len(s.reader.buf) {
-				s.frame.Data = make([]byte, len(s.reader.buf))
+			if len(s.frame.Data) != rbufLen {
+				s.frame.Data = make([]byte, rbufLen)
 			}
 			_, tsNs, eof, err := s.reader.NextFrameInto(s.frame.Data)
 			if err != nil || eof {
@@ -446,10 +555,10 @@ func (s *videoSlot) rewindLoop() (int64, bool) {
 			}
 			s.lastTsNs = tsNs
 			if tsNs >= s.loopStartNs {
-				s.frame.Width = s.reader.width
-				s.frame.Height = s.reader.height
-				s.frame.Stride = s.reader.stride
-				s.frame.IsNV12 = s.reader.isNV12
+				s.frame.Width = rw
+				s.frame.Height = rh
+				s.frame.Stride = rstride
+				s.frame.IsNV12 = rnv12
 				s.hasFrame = true
 				s.startedAt = time.Now().Add(-time.Duration(float64(tsNs) / sp))
 				return tsNs, true
@@ -469,6 +578,7 @@ func (s *videoSlot) advance(now time.Time) (bool, func()) {
 	if speed <= 0.1 {
 		speed = 1.0
 	}
+	rw, rh, rstride, rnv12, rbufLen, rfps := s.reader.Dims()
 	elapsedNs := int64(float64(now.Sub(s.startedAt).Nanoseconds()) * speed)
 	changed := false
 	for steps := 0; steps < 4; steps++ {
@@ -483,8 +593,8 @@ func (s *videoSlot) advance(now time.Time) (bool, func()) {
 			}
 			return changed, nil
 		}
-		if len(s.frame.Data) != len(s.reader.buf) {
-			s.frame.Data = make([]byte, len(s.reader.buf))
+		if len(s.frame.Data) != rbufLen {
+			s.frame.Data = make([]byte, rbufLen)
 		}
 		_, tsNs, eof, err := s.reader.NextFrameInto(s.frame.Data)
 		if err != nil {
@@ -507,13 +617,13 @@ func (s *videoSlot) advance(now time.Time) (bool, func()) {
 			s.onEnd = nil
 			return changed, cb
 		}
-		s.frame.Width = s.reader.width
-		s.frame.Height = s.reader.height
-		s.frame.Stride = s.reader.stride
-		s.frame.IsNV12 = s.reader.isNV12
+		s.frame.Width = rw
+		s.frame.Height = rh
+		s.frame.Stride = rstride
+		s.frame.IsNV12 = rnv12
 		s.hasFrame = true
-		if tsNs <= s.lastTsNs && s.reader.fps > 0 {
-			s.lastTsNs += int64(float64(time.Second) / s.reader.fps)
+		if tsNs <= s.lastTsNs && rfps > 0 {
+			s.lastTsNs += int64(float64(time.Second) / rfps)
 		} else {
 			s.lastTsNs = tsNs
 		}
@@ -556,7 +666,9 @@ func (e *VideoEngine) Close() {
 		e.next.close()
 		e.next = nil
 	}
+	e.currentKey = ""
 	e.isMixing = false
+	e.forceDirty = true
 }
 
 func (e *VideoEngine) SetPaused(paused bool) {
@@ -633,7 +745,7 @@ func (e *VideoEngine) PlayClip(clipKey, path string, loop bool, speed float64, f
 	if e.isMixing && e.next != nil {
 		curSlot = e.next
 	}
-	if clipKey == e.currentKey && loop && curSlot != nil && curSlot.reader != nil && !curSlot.ended {
+	if clipKey == e.currentKey && loop && curSlot != nil && curSlot.path == path && curSlot.keyEnabled == keyEnabled && curSlot.reader != nil && !curSlot.ended {
 		if curSlot.flipX != flipX {
 			curSlot.flipX = flipX
 			e.forceDirty = true
@@ -658,10 +770,11 @@ func (e *VideoEngine) PlayClip(clipKey, path string, loop bool, speed float64, f
 	e.currentKey = ""
 	e.mu.Unlock()
 
-	rd, err := openMFVideoReader(path)
+	rd, err := openFrameSource(path)
 	if err != nil {
 		return false
 	}
+	rw, rh, rstride, rnv12, rbufLen, _ := rd.Dims()
 	slot := &videoSlot{
 		clipKey:    clipKey,
 		path:       path,
@@ -674,16 +787,17 @@ func (e *VideoEngine) PlayClip(clipKey, path string, loop bool, speed float64, f
 		lastTsNs:   -1,
 		onEnd:      onEnd,
 	}
-	buf, tsNs, eof, err := rd.NextFrameInto(rd.buf)
+	dstBuf := make([]byte, rbufLen)
+	buf, tsNs, eof, err := rd.NextFrameInto(dstBuf)
 	if err != nil || eof {
 		slot.close()
 		return false
 	}
 	slot.frame = VideoFrame{
-		Width:  rd.width,
-		Height: rd.height,
-		Stride: rd.stride,
-		IsNV12: rd.isNV12,
+		Width:  rw,
+		Height: rh,
+		Stride: rstride,
+		IsNV12: rnv12,
 		Data:   append([]byte(nil), buf...),
 	}
 	slot.hasFrame = true

@@ -205,3 +205,139 @@ func TestStudioFullWorkflowWithLiveRuntimeAPI(t *testing.T) {
 		t.Fatalf("import round-trip mismatch: id=%s ledge=%.3f hitboxes=%d", cloned.ID, cloned.Config.Anchors.WindowTopLedge, len(cloned.Config.Hitboxes))
 	}
 }
+
+func TestStudioDeleteAssetAndProjectGuards(t *testing.T) {
+	tmp := t.TempDir()
+	ws := &Workspace{RootDir: filepath.Join(tmp, "studio")}
+	srv := httptest.NewServer(NewStudioServer(ws, filepath.Join(tmp, "missing-rt.json")).Handler())
+	defer srv.Close()
+
+	// Verify no-store cache headers on embedded HTML/JS.
+	resp, err := http.Get(srv.URL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	_ = resp.Body.Close()
+	if cc := resp.Header.Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Fatalf("expected no-store Cache-Control header, got %q", cc)
+	}
+
+	// Create draft and confirm starter asset cannot escape assets/ on delete.
+	resp, err = http.Post(srv.URL+"/studio/api/projects/new", "application/json", strings.NewReader(`{"id":"guard-test","name":"Guard"}`))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create draft: err=%v status=%v", err, resp)
+	}
+	_ = resp.Body.Close()
+
+	for _, bad := range []string{"../avatar.toml", "avatar.toml", "assets/../../x"} {
+		body, _ := json.Marshal(map[string]string{"path": bad})
+		r, err := http.Post(srv.URL+"/studio/api/projects/guard-test/assets/delete", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("delete guard req: %v", err)
+		}
+		_ = r.Body.Close()
+		if r.StatusCode < 400 {
+			t.Fatalf("expected 4xx rejecting dangerous delete path %q, got %d", bad, r.StatusCode)
+		}
+	}
+
+	// Valid delete inside assets/ returns updated ProjectDetail.
+	okBody, _ := json.Marshal(map[string]string{"path": "assets/anchors/idle.png"})
+	resp, err = http.Post(srv.URL+"/studio/api/projects/guard-test/assets/delete", "application/json", bytes.NewReader(okBody))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 deleting starter asset, err=%v status=%v", err, resp)
+	}
+	var updated ProjectDetail
+	_ = json.NewDecoder(resp.Body).Decode(&updated)
+	_ = resp.Body.Close()
+	if updated.Validation.Valid {
+		t.Fatalf("expected validation to fail once idle.png is deleted")
+	}
+
+	// Delete project via HTTP DELETE.
+	delReq, _ := http.NewRequest(http.MethodDelete, srv.URL+"/studio/api/projects/guard-test", nil)
+	resp, err = http.DefaultClient.Do(delReq)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE project failed: err=%v status=%v", err, resp)
+	}
+	_ = resp.Body.Close()
+
+	resp, err = http.Get(srv.URL + "/studio/api/projects/guard-test")
+	if err != nil || resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 after project delete, got %v", resp)
+	}
+	_ = resp.Body.Close()
+}
+
+func TestStudioSequenceAndLocaleDialogues(t *testing.T) {
+	tmp := t.TempDir()
+	ws := &Workspace{RootDir: filepath.Join(tmp, "studio")}
+	srv := httptest.NewServer(NewStudioServer(ws, filepath.Join(tmp, "missing-rt.json")).Handler())
+	defer srv.Close()
+
+	resp, err := http.Post(srv.URL+"/studio/api/projects/new", "application/json", strings.NewReader(`{"id":"seq-demo","name":"Seq"}`))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create draft: err=%v status=%v", err, resp)
+	}
+	var det ProjectDetail
+	_ = json.NewDecoder(resp.Body).Decode(&det)
+	_ = resp.Body.Close()
+
+	// Upload a 2-frame PNG sequence via /assets/sequence.
+	var pngBuf bytes.Buffer
+	img := image.NewNRGBA(image.Rect(0, 0, 8, 8))
+	img.SetNRGBA(2, 2, color.NRGBA{100, 180, 250, 220})
+	_ = png.Encode(&pngBuf, img)
+
+	var mp bytes.Buffer
+	mw := multipart.NewWriter(&mp)
+	_ = mw.WriteField("name", "idle_frames")
+	for _, fn := range []string{"0001.png", "0002.png"} {
+		fw, _ := mw.CreateFormFile("frames", fn)
+		_, _ = fw.Write(pngBuf.Bytes())
+	}
+	_ = mw.Close()
+
+	resp, err = http.Post(srv.URL+"/studio/api/projects/seq-demo/assets/sequence", mw.FormDataContentType(), &mp)
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("sequence upload failed: err=%v status=%v", err, resp)
+	}
+	var seqItem AssetItem
+	_ = json.NewDecoder(resp.Body).Decode(&seqItem)
+	_ = resp.Body.Close()
+	if seqItem.Kind != "sequence" || len(seqItem.Frames) != 2 {
+		t.Fatalf("unexpected sequence item: %+v", seqItem)
+	}
+
+	// Switch renderer to alpha_sequence, bind sequence to idle, add polygon hitbox & en locale dialogue.
+	det.Config.Renderer.Type = "alpha_sequence"
+	det.Config.States["idle"] = avatar.StateSlot{Loop: &avatar.ClipRef{Src: seqItem.Path, Speed: 1.0}}
+	det.Config.Hitboxes = []avatar.HitboxConfig{{
+		ID: "tail_poly", Shape: "polygon", Points: [][]float64{{0.3, 0.5}, {0.7, 0.5}, {0.5, 0.8}},
+	}}
+	det.LocaleDialogues = map[string]avatar.DialoguesConfig{
+		"en": {
+			Lang: "en",
+			States: map[string][]avatar.DialogueEntry{
+				"done": {{Text: "Done!"}},
+			},
+		},
+	}
+	putBody, _ := json.Marshal(map[string]any{
+		"config":          det.Config,
+		"dialogues":       det.Dialogues,
+		"localeDialogues": det.LocaleDialogues,
+	})
+	putReq, _ := http.NewRequest(http.MethodPut, srv.URL+"/studio/api/projects/seq-demo/config", bytes.NewReader(putBody))
+	putReq.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(putReq)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("save seq/locale config: err=%v status=%v", err, resp)
+	}
+	var saved ProjectDetail
+	_ = json.NewDecoder(resp.Body).Decode(&saved)
+	_ = resp.Body.Close()
+	if !saved.Validation.Valid || saved.LocaleDialogues["en"].States["done"][0].Text != "Done!" {
+		t.Fatalf("expected valid sequence pack + en locale saved, got valid=%v locales=%+v", saved.Validation.Valid, saved.LocaleDialogues)
+	}
+}

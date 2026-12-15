@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+      - name: Go vet & unit tests
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+      - name: Build binaries & validate minimal pack
+        shell: pwsh
+        run: |
+          ./scripts/build_all.ps1 -SkipTests
+          ./bin/aaf.exe pack validate examples/minimal-avatar
+
+  cross-compile-check:
+    strategy:
+      matrix:
+        os: [ ubuntu-latest, macos-latest ]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+      - name: Verify cross-platform package build & core tests
+        run: |
+          go test -count=1 ./core/... ./adapters/... ./apps/cli ./apps/studio
+          GOOS=linux go build ./...
+          GOOS=darwin go build ./...

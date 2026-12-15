@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/WittyRyuji/AgentAvatarFramework/core/multiagent"
 	"github.com/WittyRyuji/AgentAvatarFramework/core/schema"
@@ -272,5 +273,182 @@ func TestClipHorizontalOverhangAndEdgeRecovery(t *testing.T) {
 	}
 	if pg > pr+0.05 {
 		t.Fatalf("expected green spill suppressed on edge, got pg=%.3f vs pr=%.3f", pg, pr)
+	}
+}
+
+func TestAlphaSequencePlaybackInVideoEngine(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "seq")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Write 3 sequential transparent RGBA frames with changing Red channel (10, 80, 200).
+	for i, rv := range []uint8{10, 80, 200} {
+		im := image.NewNRGBA(image.Rect(0, 0, 4, 4))
+		im.SetNRGBA(1, 1, color.NRGBA{rv, 40, 60, 180})
+		f, err := os.Create(filepath.Join(dir, "000"+string(rune('1'+i))+".png"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = png.Encode(f, im)
+		_ = f.Close()
+	}
+
+	eng := NewVideoEngine()
+	defer eng.Close()
+	if !eng.PlayClip("state:idle:loop", dir, true, 1.0, false, false, nil) {
+		t.Fatal("expected alpha_sequence dir to play in VideoEngine")
+	}
+	var gotRed []byte
+	eng.WithFrames(time.Now(), func(snap RenderSnapshot) {
+		if snap.FrameA != nil && !snap.FrameA.IsNV12 {
+			gotRed = append(gotRed, snap.FrameA.Data[(1*4+1)*4+2])
+		}
+	})
+	eng.Tick(time.Now().Add(25 * time.Millisecond))
+	eng.WithFrames(time.Now().Add(25*time.Millisecond), func(snap RenderSnapshot) {
+		if snap.FrameA != nil {
+			gotRed = append(gotRed, snap.FrameA.Data[(1*4+1)*4+2])
+		}
+	})
+	eng.Tick(time.Now().Add(55 * time.Millisecond))
+	eng.WithFrames(time.Now().Add(55*time.Millisecond), func(snap RenderSnapshot) {
+		if snap.FrameA != nil {
+			gotRed = append(gotRed, snap.FrameA.Data[(1*4+1)*4+2])
+		}
+	})
+	if len(gotRed) != 3 || gotRed[0] != 10 || gotRed[1] < 78 || gotRed[1] > 82 || gotRed[2] < 198 {
+		t.Fatalf("expected alpha_sequence frames [10 -> ~80 -> 200], got red=%v", gotRed)
+	}
+}
+
+func TestSettingsWindowRender(t *testing.T) {
+	snap := SettingsSnapshot{
+		ActivePackID:             "gpt-chan",
+		ActivePackName:           "GPT娘",
+		Packs:                    []SettingsPackItem{{ID: "gpt-chan", Name: "GPT娘", Version: "1.0.0"}, {ID: "iris-official", Name: "Iris", Version: "1.0.0"}},
+		Behavior:                 "peek_bottom",
+		AudioVolume:              75,
+		StrollEnabled:            true,
+		Pinned:                   true,
+		PowerSaverFPS:            false,
+		IdleFrequency:            "relaxed",
+		PeekSideOffsetPx:         6,
+		PeekWindowTopOffsetPx:    5,
+		PeekTaskbarOffsetPx:      -4,
+		EffectiveSideOffsetPx:    6,
+		EffectiveWindowTopOffPx:  5,
+		EffectiveTaskbarOffsetPx: -4,
+	}
+	sw := NewSettingsWindow(1.5, SettingsCallbacks{
+		GetState: func() SettingsSnapshot { return snap },
+	})
+	defer sw.destroyDIB()
+
+	dumpDir := os.Getenv("AAF_DUMP_SETTINGS_PREVIEW")
+	dumpPNG := func(name string) {
+		if dumpDir == "" || len(sw.dibBits) == 0 {
+			return
+		}
+		_ = os.MkdirAll(dumpDir, 0o755)
+		img := image.NewNRGBA(image.Rect(0, 0, sw.dibW, sw.dibH))
+		for y := 0; y < sw.dibH; y++ {
+			for x := 0; x < sw.dibW; x++ {
+				off := (y*sw.dibW + x) * 4
+				b, g, r, a := sw.dibBits[off], sw.dibBits[off+1], sw.dibBits[off+2], sw.dibBits[off+3]
+				if a > 0 && a < 255 {
+					r = uint8(min(255, int(r)*255/int(a)))
+					g = uint8(min(255, int(g)*255/int(a)))
+					b = uint8(min(255, int(b)*255/int(a)))
+				}
+				img.SetNRGBA(x, y, color.NRGBA{R: r, G: g, B: b, A: a})
+			}
+		}
+		f, err := os.Create(filepath.Join(dumpDir, name))
+		if err == nil {
+			_ = png.Encode(f, img)
+			_ = f.Close()
+		}
+	}
+
+	sw.activeTab = 0
+	sw.render()
+	if len(sw.hits) < 20 {
+		t.Fatalf("expected >=20 interactive hits on Tab 0, got %d", len(sw.hits))
+	}
+	dumpPNG("native_settings_tab0.png")
+
+	sw.activeTab = 1
+	sw.render()
+	if len(sw.hits) < 12 {
+		t.Fatalf("expected >=12 interactive hits on Tab 1, got %d", len(sw.hits))
+	}
+	dumpPNG("native_settings_tab1.png")
+}
+
+func TestVideoEnginePlayClipSameKeyDifferentPath(t *testing.T) {
+	mkSeq := func(name string, red uint8) string {
+		dir := filepath.Join(t.TempDir(), name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", name, err)
+		}
+		img := image.NewNRGBA(image.Rect(0, 0, 4, 4))
+		for y := 0; y < 4; y++ {
+			for x := 0; x < 4; x++ {
+				img.SetNRGBA(x, y, color.NRGBA{R: red, G: 20, B: 40, A: 255})
+			}
+		}
+		f, err := os.Create(filepath.Join(dir, "frame_0001.png"))
+		if err != nil {
+			t.Fatalf("create frame: %v", err)
+		}
+		_ = png.Encode(f, img)
+		_ = f.Close()
+		return dir
+	}
+
+	packA := mkSeq("packA", 30)
+	packB := mkSeq("packB", 220)
+
+	eng := NewVideoEngine()
+	defer eng.Close()
+
+	if !eng.PlayClip("state:idle:loop", packA, true, 1.0, false, false, nil) {
+		t.Fatal("PlayClip packA failed")
+	}
+	if !eng.PlayClip("state:idle:loop", packB, true, 1.0, false, false, nil) {
+		t.Fatal("PlayClip packB with same clipKey failed")
+	}
+	// After mix window, active frame must be packB (R=220), NOT stuck on packA (R=30)!
+	eng.Tick(time.Now().Add(400 * time.Millisecond))
+	var gotRed uint8
+	eng.WithFrames(time.Now().Add(400*time.Millisecond), func(snap RenderSnapshot) {
+		if snap.FrameA != nil && len(snap.FrameA.Data) >= 4 {
+			gotRed = snap.FrameA.Data[2]
+		}
+	})
+	if gotRed < 200 {
+		t.Fatalf("expected switched packB frame (R~220) after same-key PlayClip, got R=%d", gotRed)
+	}
+}
+
+func TestDetectCharacterHeadTopFrac(t *testing.T) {
+	const w, h = 240, 430
+	buf := make([]byte, w*h*4)
+	// Paint a solid character silhouette starting at y = 148 (~0.344 of height, matching GPT-chan's horns)
+	// plus a tiny floating 2px fairy wisp at y = 50 that must be ignored.
+	for x := 118; x < 120; x++ {
+		buf[(50*w+x)*4+3] = 255
+	}
+	for y := 148; y < 380; y++ {
+		for x := 100; x < 140; x++ {
+			buf[(y*w+x)*4+3] = 255
+		}
+	}
+	frac, ok := DetectCharacterHeadTopFrac(buf, w, h, "home")
+	if !ok {
+		t.Fatal("expected head top detection to succeed")
+	}
+	if frac < 0.33 || frac > 0.36 {
+		t.Fatalf("expected detected headTopFrac ~0.344 (ignoring 2px wisp at 0.116), got %.3f", frac)
 	}
 }

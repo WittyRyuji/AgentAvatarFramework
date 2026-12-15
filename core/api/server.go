@@ -19,9 +19,13 @@ type ServerConfig struct {
 	Token         string
 	DebugNoAuth   bool
 	Flow          *eventflow.Engine
-	Packs         *avatar.Store
-	OnPackSwap    func(*avatar.Pack)
-	OnPackInstall func(archivePath string) error
+	Packs               *avatar.Store
+	OnPackSwap          func(*avatar.Pack)
+	OnBeforePackInstall func(archivePath string)
+	OnPackInstall       func(archivePath string) error
+	OnGetConfig         func() RuntimeConfigResponse
+	OnUpdateConfig      func(UpdateConfigRequest) (RuntimeConfigResponse, error)
+	OnTriggerBehavior   func(behavior string) error
 }
 
 type HealthResponse struct {
@@ -71,6 +75,94 @@ func (r InstallPackRequest) Validate() []schema.ValidationIssue {
 		return []schema.ValidationIssue{{Loc: []string{"body", "archivePath"}, Msg: "archivePath is required", Type: "missing"}}
 	}
 	return nil
+}
+
+// RuntimeConfigResponse reports user-tunable desktop runtime settings and effective peek offsets.
+type RuntimeConfigResponse struct {
+	Width                    int                   `json:"width"`
+	Height                   int                   `json:"height"`
+	AudioVolume              int                   `json:"audioVolume"`
+	StrollEnabled            bool                  `json:"strollEnabled"`
+	Pinned                   bool                  `json:"pinned"`
+	IdleFrequency            string                `json:"idleFrequency"`
+	SelfName                 string                `json:"selfName"`
+	UserName                 string                `json:"userName"`
+	PowerSaverFPS            bool                  `json:"powerSaverFps"`
+	Behavior                 string                `json:"behavior,omitempty"`
+	ActivePack               *schema.ActivePackRef `json:"activePack,omitempty"`
+	PeekSideOffsetPx         int                   `json:"peekSideOffsetPx"`
+	PeekWindowTopOffsetPx    int                   `json:"peekWindowTopOffsetPx"`
+	PeekTaskbarOffsetPx      int                   `json:"peekTaskbarOffsetPx"`
+	PackAnchors              avatar.AnchorsConfig  `json:"packAnchors"`
+	EffectiveSideOffsetPx    int                   `json:"effectiveSideOffsetPx"`
+	EffectiveWindowTopOffPx  int                   `json:"effectiveWindowTopOffsetPx"`
+	EffectiveTaskbarOffsetPx int                   `json:"effectiveTaskbarOffsetPx"`
+}
+
+// UpdateConfigRequest updates one or more runtime preferences live without restarting aaf-runtime.
+type UpdateConfigRequest struct {
+	AudioVolume           *int    `json:"audioVolume,omitempty" doc:"Voice volume 0..100"`
+	StrollEnabled         *bool   `json:"strollEnabled,omitempty" doc:"Enable autonomous stroll & edge peeks"`
+	Pinned                *bool   `json:"pinned,omitempty" doc:"Keep avatar window always on top"`
+	IdleFrequency         *string `json:"idleFrequency,omitempty" doc:"quiet | relaxed | normal | lively"`
+	SelfName              *string `json:"selfName,omitempty" doc:"Override avatar self-reference name (%Self%)"`
+	UserName              *string `json:"userName,omitempty" doc:"Override user display name (%User%)"`
+	PowerSaverFPS         *bool   `json:"powerSaverFps,omitempty" doc:"Cap idle render FPS for lower GPU/CPU power"`
+	PeekSideOffsetPx      *int    `json:"peekSideOffsetPx,omitempty" doc:"Mirrored horizontal pixel offset for side peeks (+px tucks deeper into edge: right +px / left -px; -px pulls inward), range [-200, 200]"`
+	PeekWindowTopOffsetPx *int    `json:"peekWindowTopOffsetPx,omitempty" doc:"Vertical pixel offset for window-top peek (+px down, -px up), range [-200, 200]"`
+	PeekTaskbarOffsetPx   *int    `json:"peekTaskbarOffsetPx,omitempty" doc:"Vertical pixel offset for taskbar peek (+px down, -px up), range [-200, 200]"`
+}
+
+func (r UpdateConfigRequest) Validate() []schema.ValidationIssue {
+	var issues []schema.ValidationIssue
+	check := func(name string, p *int, lo, hi int) {
+		if p != nil && (*p < lo || *p > hi) {
+			issues = append(issues, schema.ValidationIssue{
+				Loc:  []string{"body", name},
+				Msg:  fmt.Sprintf("must be between %d and %d", lo, hi),
+				Type: "value_error",
+			})
+		}
+	}
+	check("audioVolume", r.AudioVolume, 0, 100)
+	check("peekSideOffsetPx", r.PeekSideOffsetPx, -200, 200)
+	check("peekWindowTopOffsetPx", r.PeekWindowTopOffsetPx, -200, 200)
+	check("peekTaskbarOffsetPx", r.PeekTaskbarOffsetPx, -200, 200)
+	if r.IdleFrequency != nil {
+		switch strings.ToLower(strings.TrimSpace(*r.IdleFrequency)) {
+		case "quiet", "relaxed", "normal", "lively":
+		default:
+			issues = append(issues, schema.ValidationIssue{
+				Loc:  []string{"body", "idleFrequency"},
+				Msg:  "must be one of quiet, relaxed, normal, lively",
+				Type: "value_error",
+			})
+		}
+	}
+	return issues
+}
+
+// TriggerBehaviorRequest asks the desktop runtime to enter an idle posture (e.g. for live alignment calibration).
+type TriggerBehaviorRequest struct {
+	Behavior string `json:"behavior" doc:"home | stroll | peek_side | peek_left | peek_right | peek_bottom | peek_window_top"`
+}
+
+func (r TriggerBehaviorRequest) Validate() []schema.ValidationIssue {
+	switch strings.ToLower(strings.TrimSpace(r.Behavior)) {
+	case "home", "stroll", "peek_side", "peek_left", "peek_right", "peek_bottom", "peek_window_top":
+		return nil
+	default:
+		return []schema.ValidationIssue{{
+			Loc:  []string{"body", "behavior"},
+			Msg:  "must be one of home, stroll, peek_side, peek_left, peek_right, peek_bottom, peek_window_top",
+			Type: "value_error",
+		}}
+	}
+}
+
+type TriggerBehaviorResponse struct {
+	OK       bool   `json:"ok"`
+	Behavior string `json:"behavior"`
 }
 
 // NewServer constructs the full AAF v1 Router wired to core/eventflow and core/avatar.
@@ -205,8 +297,14 @@ func NewServer(cfg ServerConfig) *Router {
 				return avatar.PackSummary{}, &HTTPError{Code: http.StatusNotFound, Message: "pack store unavailable"}
 			}
 			arch := strings.TrimSpace(req.ArchivePath)
+			if cfg.OnBeforePackInstall != nil {
+				cfg.OnBeforePackInstall(arch)
+			}
 			p, err := cfg.Packs.InstallArchive(arch)
 			if err != nil {
+				if cur := cfg.Packs.Active(); cur != nil && cfg.OnPackSwap != nil {
+					cfg.OnPackSwap(cur)
+				}
 				return avatar.PackSummary{}, &HTTPError{
 					Code:    http.StatusUnprocessableEntity,
 					Message: "invalid_pack",
@@ -216,7 +314,8 @@ func NewServer(cfg ServerConfig) *Router {
 			if cfg.OnPackInstall != nil {
 				_ = cfg.OnPackInstall(arch)
 			}
-			if req.Activate {
+			cur := cfg.Packs.Active()
+			if req.Activate || (cur != nil && cur.Config.Meta.ID == p.Config.Meta.ID) {
 				if activated, err := cfg.Packs.Activate(p.Config.Meta.ID); err == nil {
 					p = activated
 					if cfg.OnPackSwap != nil {
@@ -225,6 +324,34 @@ func NewServer(cfg ServerConfig) *Router {
 				}
 			}
 			return p.Summary(), nil
+		})
+
+	Get(r, "/v1/config", "Read desktop runtime preferences and peek pixel fine-tuning offsets", false,
+		func(_ context.Context) (RuntimeConfigResponse, error) {
+			if cfg.OnGetConfig == nil {
+				return RuntimeConfigResponse{}, &HTTPError{Code: http.StatusNotImplemented, Message: "runtime config unavailable"}
+			}
+			return cfg.OnGetConfig(), nil
+		})
+
+	Post(r, "/v1/config", "Update desktop runtime peek pixel offsets live and persist to config.toml", true,
+		func(_ context.Context, req UpdateConfigRequest) (RuntimeConfigResponse, error) {
+			if cfg.OnUpdateConfig == nil {
+				return RuntimeConfigResponse{}, &HTTPError{Code: http.StatusNotImplemented, Message: "runtime config unavailable"}
+			}
+			return cfg.OnUpdateConfig(req)
+		})
+
+	Post(r, "/v1/behavior", "Trigger a desktop posture (home / peek_left / peek_right / peek_window_top / peek_bottom / stroll)", true,
+		func(_ context.Context, req TriggerBehaviorRequest) (TriggerBehaviorResponse, error) {
+			if cfg.OnTriggerBehavior == nil {
+				return TriggerBehaviorResponse{}, &HTTPError{Code: http.StatusNotImplemented, Message: "behavior control unavailable"}
+			}
+			beh := strings.ToLower(strings.TrimSpace(req.Behavior))
+			if err := cfg.OnTriggerBehavior(beh); err != nil {
+				return TriggerBehaviorResponse{}, &HTTPError{Code: http.StatusBadRequest, Message: err.Error()}
+			}
+			return TriggerBehaviorResponse{OK: true, Behavior: beh}, nil
 		})
 
 	r.HandleRaw(http.MethodGet, "/v1/stream", "Real-time SSE stream of FlowEvent updates", false,

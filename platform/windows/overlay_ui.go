@@ -157,8 +157,70 @@ type UIOverlayInput struct {
 	Menu       ContextMenuState
 	Unread     []schema.SessionSnapshot
 	InboxOpen  bool
-	TimeSec    float32
-	HoverID    string
+	TimeSec     float32
+	HoverID     string
+	Hovered     bool
+	Resizing    bool
+	HeadTopFrac float32 // Optional auto-detected opaque head-top Y fraction in [0..1]
+}
+
+// DetectCharacterHeadTopFrac scans the rendered premultiplied BGRA character layer top-down
+// inside the head column band to find the character's actual opaque head-top Y fraction.
+// Requiring a contiguous solid run (alpha >= 200) ignores soft multi-agent fairy-glow wisps.
+func DetectCharacterHeadTopFrac(buf []byte, w, h int, behavior string) (float32, bool) {
+	if w <= 16 || h <= 16 || len(buf) < w*h*4 {
+		return 0, false
+	}
+	x0Frac, x1Frac := 0.34, 0.66
+	switch behavior {
+	case "peek_right":
+		x0Frac, x1Frac = 0.52, 0.94
+	case "peek_left":
+		x0Frac, x1Frac = 0.06, 0.48
+	}
+	x0 := max(0, int(math.Round(float64(w)*x0Frac)))
+	x1 := min(w-1, int(math.Round(float64(w)*x1Frac)))
+	y0 := max(4, int(math.Round(float64(h)*0.08)))
+	y1 := min(h-1, int(math.Round(float64(h)*0.86)))
+	minRun := max(4, w/45)
+
+	for y := y0; y <= y1; y += 2 {
+		rowOff := y * w * 4
+		run := 0
+		for x := x0; x <= x1; x++ {
+			if buf[rowOff+x*4+3] >= 200 {
+				run++
+				if run >= minRun {
+					return float32(y) / float32(h), true
+				}
+			} else {
+				run = 0
+			}
+		}
+	}
+	return 0, false
+}
+
+// detectCharacterHeadRightFrac finds the rightmost opaque pixel of the character's head/horns
+// in the upper head band so peek_window_top bubbles can shift right cleanly without covering her face.
+func detectCharacterHeadRightFrac(buf []byte, w, h int, headTopFrac float32) float32 {
+	if w <= 16 || h <= 16 || len(buf) < w*h*4 {
+		return 0.62
+	}
+	y0 := max(0, int(math.Round(float64(headTopFrac*float32(h)))))
+	y1 := min(h-1, int(math.Round(float64((headTopFrac+0.15)*float32(h)))))
+	maxX := int(math.Round(float64(w) * 0.56))
+	limitX := min(w-1, int(math.Round(float64(w)*0.74)))
+	for y := y0; y <= y1; y += 2 {
+		rowOff := y * w * 4
+		for x := limitX; x > maxX; x-- {
+			if buf[rowOff+x*4+3] >= 180 {
+				maxX = x
+				break
+			}
+		}
+	}
+	return clampF32(float32(maxX)/float32(w), 0.56, 0.72)
 }
 
 func blendPremulOver(dst []byte, off int, sr, sg, sb, sa float32) {
@@ -451,6 +513,9 @@ func RenderUIOverlay(dst []byte, in UIOverlayInput) []UIHitRect {
 				headTopFrac = 0.179
 			}
 		}
+		if in.HeadTopFrac > 0.08 && in.HeadTopFrac < 0.85 {
+			headTopFrac = in.HeadTopFrac
+		}
 
 		tailOnRight := in.Behavior == "peek_right"
 		emoteMargin := px(24)
@@ -458,9 +523,9 @@ func RenderUIOverlay(dst []byte, in UIOverlayInput) []UIHitRect {
 		if tailOnRight {
 			cx = anchorXFrac*W - px(58)
 		}
-		cy := headTopFrac*H - px(14)
+		cy := headTopFrac*H - px(12)
 		if in.Bubble.Visible {
-			cy = headTopFrac*H + px(22)
+			cy = headTopFrac*H + px(14)
 		}
 		cx = clampF32(cx, sL+emoteMargin, W-sR-emoteMargin)
 		cy = clampF32(cy, sT+emoteMargin, H-sB-emoteMargin)
@@ -589,58 +654,59 @@ func RenderUIOverlay(dst []byte, in UIOverlayInput) []UIHitRect {
 
 		availW := maxF32(px(116), W-sL-sR)
 		padX, padY := px(11), px(8)
-		innerMaxW := maxF32(px(80), availW-padX*2)
-
 		isChat := in.Bubble.Mode == "chat"
-		var titleW, titleH float32
-		if !isChat && in.Bubble.Title != "" {
-			titleW, titleH = surf.measureText(in.Bubble.Title, fTitle, innerMaxW-px(18), stringAlignNear)
-			titleW += px(20)
-		}
-		bodyW, bodyH := surf.measureText(in.Bubble.Body, fBody, innerMaxW, stringAlignNear)
-		var subW, subH float32
-		if in.Bubble.Sub != "" {
-			subW, subH = surf.measureText(in.Bubble.Sub, fSub, innerMaxW, stringAlignNear)
-		}
-
-		contentW := maxF32(bodyW, maxF32(titleW, subW))
 		optPadX, optPadY, optGap := px(8), px(5), px(4)
-		optHeights := make([]float32, len(in.Bubble.Options))
-		var totalOptH float32
-		for i, opt := range in.Bubble.Options {
-			ow, oh := surf.measureText(opt, fOpt, innerMaxW-optPadX*2, stringAlignNear)
-			contentW = maxF32(contentW, ow+optPadX*2)
-			ohFull := maxF32(px(24), oh+optPadY*2)
-			optHeights[i] = ohFull
-			totalOptH += ohFull
-			if i > 0 {
-				totalOptH += optGap
+
+		measureLayout := func(maxBubbleW float32) (bw, bh, wrapW, titleH, bodyH, subH float32, optHeights []float32) {
+			innerMaxW := maxF32(px(72), maxBubbleW-padX*2)
+			var titleW, subW float32
+			if !isChat && in.Bubble.Title != "" {
+				titleW, titleH = surf.measureText(in.Bubble.Title, fTitle, innerMaxW-px(18), stringAlignNear)
+				titleW += px(20)
 			}
+			bodyW, _ := surf.measureText(in.Bubble.Body, fBody, innerMaxW, stringAlignNear)
+			if in.Bubble.Sub != "" {
+				subW, _ = surf.measureText(in.Bubble.Sub, fSub, innerMaxW, stringAlignNear)
+			}
+			contentW := maxF32(bodyW, maxF32(titleW, subW))
+			optHeights = make([]float32, len(in.Bubble.Options))
+			var totalOptH float32
+			for i, opt := range in.Bubble.Options {
+				ow, oh := surf.measureText(opt, fOpt, innerMaxW-optPadX*2, stringAlignNear)
+				contentW = maxF32(contentW, ow+optPadX*2)
+				ohFull := maxF32(px(24), oh+optPadY*2)
+				optHeights[i] = ohFull
+				totalOptH += ohFull
+				if i > 0 {
+					totalOptH += optGap
+				}
+			}
+			bw = clampF32(contentW+padX*2+px(4), px(84), maxBubbleW)
+			wrapW = bw - padX*2
+			_, bodyH = surf.measureText(in.Bubble.Body, fBody, wrapW, stringAlignNear)
+			if in.Bubble.Sub != "" {
+				_, subH = surf.measureText(in.Bubble.Sub, fSub, wrapW, stringAlignNear)
+			}
+			bh = padY*2 + bodyH
+			if !isChat && in.Bubble.Title != "" {
+				bh += titleH + px(4)
+			}
+			if in.Bubble.Sub != "" {
+				bh += subH + px(3)
+			}
+			if len(in.Bubble.Options) > 0 {
+				bh += px(6) + totalOptH
+			}
+			return
 		}
 
-		bw := clampF32(contentW+padX*2+px(4), px(92), availW)
-		wrapW := bw - padX*2
-		_, bodyH = surf.measureText(in.Bubble.Body, fBody, wrapW, stringAlignNear)
-		if in.Bubble.Sub != "" {
-			_, subH = surf.measureText(in.Bubble.Sub, fSub, wrapW, stringAlignNear)
-		}
-		bh := padY*2 + bodyH
-		if !isChat && in.Bubble.Title != "" {
-			bh += titleH + px(4)
-		}
-		if in.Bubble.Sub != "" {
-			bh += subH + px(3)
-		}
-		if len(in.Bubble.Options) > 0 {
-			bh += px(6) + totalOptH
-		}
+		bw, bh, wrapW, titleH, bodyH, subH, optHeights := measureLayout(availW)
 
 		anchorXFrac, headTopFrac, bodyBotFrac := float32(0.50), float32(0.164), float32(0.459)
-		preferBelow := false
 		switch in.Behavior {
 		case "peek_window_top":
-			preferBelow = true
 			cs := float32(math.Max(0.35, math.Min(1.0, in.CurScale)))
+			headTopFrac = 0.404 - 0.288*cs
 			bodyBotFrac = 0.08 + 0.92*(0.352+0.062*cs)
 		case "peek_bottom":
 			headTopFrac = 0.627
@@ -653,27 +719,41 @@ func RenderUIOverlay(dst []byte, in UIOverlayInput) []UIHitRect {
 				headTopFrac = 0.179
 			}
 		}
+		if in.HeadTopFrac > 0.08 && in.HeadTopFrac < 0.85 {
+			headTopFrac = in.HeadTopFrac
+		}
 
 		anchorPxX := anchorXFrac * W
 		left := clampF32(float32(math.Round(float64(anchorPxX-bw*0.5))), sL, maxF32(sL, W-sR-bw))
 		var top float32
+		hasArrow := true
 		arrowTop := false
-		if preferBelow {
-			arrowTop = true
-			top = float32(math.Round(float64(bodyBotFrac*H + px(10))))
-			if top+bh > H-sB {
-				top = maxF32(sT, H-sB-bh)
-			}
-		} else {
-			idealTop := float32(math.Round(float64(headTopFrac*H - bh - px(10))))
-			if idealTop >= sT {
-				top = idealTop
-			} else if sT+bh <= headTopFrac*H+px(16) {
+		idealTop := float32(math.Round(float64(headTopFrac*H - bh - px(10))))
+		if idealTop >= sT {
+			top = idealTop
+		} else if in.Behavior == "peek_window_top" {
+			// Top space is insufficient during window-top perching: shift right to avoid covering the character!
+			headRightX := detectCharacterHeadRightFrac(dst, in.WinW, in.WinH, headTopFrac) * W
+			rightStart := headRightX + px(6)
+			availRight := (W - sR) - rightStart
+			if availRight >= px(92) {
+				bw, bh, wrapW, titleH, bodyH, subH, optHeights = measureLayout(availRight)
+				left = clampF32(rightStart, sL, maxF32(sL, W-sR-bw))
+				top = clampF32(headTopFrac*H-px(2), sT, maxF32(sT, bodyBotFrac*H-bh))
+				hasArrow = false
+			} else if sT+bh <= headTopFrac*H+px(26) {
+				left = maxF32(sL, W-sR-bw)
 				top = sT
 			} else {
 				arrowTop = true
-				top = minF32(H-sB-bh, float32(math.Round(float64(headTopFrac*H+px(84)))))
+				left = maxF32(sL, W-sR-bw)
+				top = minF32(H-sB-bh, float32(math.Round(float64(bodyBotFrac*H+px(10)))))
 			}
+		} else if sT+bh <= headTopFrac*H+px(32) {
+			top = sT
+		} else {
+			arrowTop = true
+			top = minF32(H-sB-bh, float32(math.Round(float64(bodyBotFrac*H+px(10)))))
 		}
 		top = maxF32(sT, top)
 		arrowX := clampF32(anchorPxX, left+px(18), left+bw-px(18))
@@ -686,7 +766,7 @@ func RenderUIOverlay(dst []byte, in UIOverlayInput) []UIHitRect {
 			border = rgba8{110, 231, 183, 158}
 		}
 
-		drawRoundCardSDF(dst, in.WinW, in.WinH, left, top, bw, bh, px(14), fill, border, true, arrowX, arrowTop, px(7.2))
+		drawRoundCardSDF(dst, in.WinW, in.WinH, left, top, bw, bh, px(14), fill, border, hasArrow, arrowX, arrowTop, px(7.2))
 
 		curY := top + padY
 		if !isChat && in.Bubble.Title != "" {
@@ -777,7 +857,7 @@ func RenderUIOverlay(dst []byte, in UIOverlayInput) []UIHitRect {
 		if hasAutoToggle {
 			toggleCount++
 		}
-		plainCount := 2 // hide + quit
+		plainCount := 3 // settings + hide + quit
 		if hasPackSwitch {
 			plainCount++
 		}
@@ -898,8 +978,52 @@ func RenderUIOverlay(dst []byte, in UIOverlayInput) []UIHitRect {
 		if hasPackSwitch {
 			drawPlainItem("m_next_pack", "切换形象包 ↻", "cycle_pack")
 		}
+		drawPlainItem("m_settings", "设置…", "open_settings")
 		drawPlainItem("m_hide", "收到托盘", "hide")
 		drawPlainItem("m_quit", "退出 AAF", "quit")
+	}
+
+	// Subtle corner drag-resize handle when hovered/resizing in standing mode.
+	if (in.Hovered || in.Resizing) && !in.Menu.Open && !in.InboxOpen && stage.IsStandingFullBody(in.Behavior) {
+		gSz := px(20)
+		gx := float32(in.WinW) - gSz - px(6)
+		gy := float32(in.WinH) - gSz - px(6)
+		if gx > px(8) && gy > px(8) {
+			activeGrip := in.Resizing || in.HoverID == "resize_grip"
+			fill := rgba8{28, 25, 42, 130}
+			border := rgba8{216, 206, 255, 115}
+			strokeCol := rgba8{235, 228, 255, 175}
+			if activeGrip {
+				fill = rgba8{124, 106, 246, 185}
+				border = rgba8{238, 232, 255, 220}
+				strokeCol = rgba8{255, 255, 255, 240}
+			}
+			drawRoundCardSDF(dst, in.WinW, in.WinH, gx, gy, gSz, gSz, px(6), fill, border, false, 0, false, 0)
+			// Draw two crisp diagonal grip ticks inside the corner handle
+			for k := 0; k < 2; k++ {
+				off := float32(k) * px(4.5)
+				steps := int(px(6))
+				if steps < 4 {
+					steps = 4
+				}
+				for s := 0; s <= steps; s++ {
+					t := float32(s) / float32(steps)
+					pxX := int(gx + gSz - px(5) - off - t*px(5.5))
+					pxY := int(gy + gSz - px(5) - (1.0-t)*px(5.5) - off)
+					if pxX >= 0 && pxX < in.WinW && pxY >= 0 && pxY < in.WinH {
+						blendPremulOver(dst, (pxY*in.WinW+pxX)*4, float32(strokeCol.R)/255, float32(strokeCol.G)/255, float32(strokeCol.B)/255, float32(strokeCol.A)/255)
+					}
+				}
+			}
+			hits = append(hits, UIHitRect{
+				ID:   "resize_grip",
+				Kind: "resize_grip",
+				X:    int(gx - px(3)),
+				Y:    int(gy - px(3)),
+				W:    int(gSz + px(6)),
+				H:    int(gSz + px(6)),
+			})
+		}
 	}
 
 	return hits

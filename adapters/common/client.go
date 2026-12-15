@@ -126,6 +126,27 @@ func (c *Client) ActivatePack(ctx context.Context, packID string) (map[string]an
 	return out, err
 }
 
+// GetConfig fetches GET /v1/config.
+func (c *Client) GetConfig(ctx context.Context) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodGet, "/v1/config", nil, &out)
+	return out, err
+}
+
+// UpdateConfig posts partial runtime preference updates to POST /v1/config.
+func (c *Client) UpdateConfig(ctx context.Context, patch map[string]any) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/v1/config", patch, &out)
+	return out, err
+}
+
+// TriggerBehavior posts POST /v1/behavior to switch desktop idle posture immediately.
+func (c *Client) TriggerBehavior(ctx context.Context, behavior string) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/v1/behavior", map[string]string{"behavior": behavior}, &out)
+	return out, err
+}
+
 func (c *Client) doJSON(ctx context.Context, method, path string, in any, out any) error {
 	var bodyReader io.Reader
 	if in != nil {

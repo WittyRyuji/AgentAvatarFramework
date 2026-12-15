@@ -40,6 +40,8 @@ func NewStudioServer(ws *Workspace, discoveryPath string) *StudioServer {
 func (s *StudioServer) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/studio/api/runtime/status", s.handleRuntimeStatus)
+	mux.HandleFunc("/studio/api/runtime/config", s.handleRuntimeConfig)
+	mux.HandleFunc("/studio/api/runtime/behavior", s.handleRuntimeBehavior)
 	mux.HandleFunc("/studio/api/projects", s.handleProjectsRoot)
 	mux.HandleFunc("/studio/api/projects/new", s.handleProjectNew)
 	mux.HandleFunc("/studio/api/projects/import", s.handleProjectImport)
@@ -122,6 +124,72 @@ func (s *StudioServer) handleRuntimeStatus(w http.ResponseWriter, r *http.Reques
 		"pid":    disc.PID,
 		"health": health,
 	})
+}
+
+func (s *StudioServer) handleRuntimeConfig(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		cli, _, ok := s.discoverRuntime()
+		if !ok {
+			writeStudioError(w, http.StatusBadGateway, "未检测到运行中的 aaf-runtime")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(cli.BaseURL, "/")+"/v1/config", nil)
+		if err != nil {
+			writeStudioError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		resp, err := s.HTTPClient.Do(req)
+		if err != nil {
+			writeStudioError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(raw)
+
+	case http.MethodPost:
+		var payload map[string]any
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&payload); err != nil {
+			writeStudioError(w, http.StatusBadRequest, "invalid json: "+err.Error())
+			return
+		}
+		code, raw, err := s.postRuntimeJSON("/v1/config", payload)
+		if err != nil {
+			writeStudioError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		_, _ = w.Write(raw)
+
+	default:
+		writeStudioError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *StudioServer) handleRuntimeBehavior(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeStudioError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var payload map[string]any
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&payload); err != nil {
+		writeStudioError(w, http.StatusBadRequest, "invalid json: "+err.Error())
+		return
+	}
+	code, raw, err := s.postRuntimeJSON("/v1/behavior", payload)
+	if err != nil {
+		writeStudioError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(raw)
 }
 
 func (s *StudioServer) handleProjectsRoot(w http.ResponseWriter, r *http.Request) {
@@ -243,16 +311,24 @@ func (s *StudioServer) handleProjectSubroute(w http.ResponseWriter, r *http.Requ
 		}
 		writeStudioJSON(w, http.StatusOK, detail)
 
+	case sub == "" && r.Method == http.MethodDelete:
+		if err := s.Workspace.DeleteProject(id); err != nil {
+			writeStudioError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": id})
+
 	case sub == "config" && r.Method == http.MethodPut:
 		var req struct {
-			Config    avatar.AvatarConfig    `json:"config"`
-			Dialogues avatar.DialoguesConfig `json:"dialogues"`
+			Config          avatar.AvatarConfig               `json:"config"`
+			Dialogues       avatar.DialoguesConfig            `json:"dialogues"`
+			LocaleDialogues map[string]avatar.DialoguesConfig `json:"localeDialogues"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 8<<20)).Decode(&req); err != nil {
 			writeStudioError(w, http.StatusBadRequest, "invalid json: "+err.Error())
 			return
 		}
-		detail, err := s.Workspace.SaveProject(id, req.Config, req.Dialogues)
+		detail, err := s.Workspace.SaveProject(id, req.Config, req.Dialogues, req.LocaleDialogues)
 		if err != nil {
 			writeStudioError(w, http.StatusBadRequest, err.Error())
 			return
@@ -276,6 +352,41 @@ func (s *StudioServer) handleProjectSubroute(w http.ResponseWriter, r *http.Requ
 			return
 		}
 		writeStudioJSON(w, http.StatusCreated, item)
+
+	case sub == "assets/sequence" && r.Method == http.MethodPost:
+		if err := r.ParseMultipartForm(256 << 20); err != nil {
+			writeStudioError(w, http.StatusBadRequest, "parse sequence upload: "+err.Error())
+			return
+		}
+		files := r.MultipartForm.File["frames"]
+		if len(files) == 0 {
+			files = r.MultipartForm.File["file"]
+		}
+		item, err := s.Workspace.SaveSequence(id, r.FormValue("name"), files)
+		if err != nil {
+			writeStudioError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeStudioJSON(w, http.StatusCreated, item)
+
+	case sub == "assets/delete" && r.Method == http.MethodPost:
+		var req struct {
+			Path string `json:"path"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			writeStudioError(w, http.StatusBadRequest, "invalid json: "+err.Error())
+			return
+		}
+		if err := s.Workspace.DeleteAsset(id, req.Path); err != nil {
+			writeStudioError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		detail, err := s.Workspace.LoadProject(id)
+		if err != nil {
+			writeStudioError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeStudioJSON(w, http.StatusOK, detail)
 
 	case strings.HasPrefix(sub, "files/") && r.Method == http.MethodGet:
 		rel := strings.TrimPrefix(sub, "files/")

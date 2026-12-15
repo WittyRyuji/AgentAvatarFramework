@@ -2,6 +2,7 @@ package stage
 
 import (
 	"math/rand"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -42,8 +43,9 @@ type Stage struct {
 	onPostTouchAct   func(action string, delay time.Duration)
 	onReturnHome     func()
 	onVisualDirty    func()
-	workingStartedAt time.Time
-	nextThoughtAt    time.Time
+	workingStartedAt  time.Time
+	nextThoughtAt     time.Time
+	nextPeekChatterAt time.Time
 }
 
 // StageOptions wires platform ports and initial pack/config into a new Stage.
@@ -85,11 +87,19 @@ func New(opts StageOptions) *Stage {
 func (s *Stage) ApplyPack(p *avatar.Pack) {
 	s.mu.Lock()
 	s.pack = p
+	s.inTouchReaction = false
 	s.multiEngine = multiagent.NewEngine(buildMultiAgentConfig(p))
-	if p != nil {
+	var savePath string
+	var cfgCopy RuntimeConfig
+	if p != nil && s.cfg.ActivePackID != p.Config.Meta.ID {
 		s.cfg.ActivePackID = p.Config.Meta.ID
+		savePath = s.cfgPath
+		cfgCopy = s.cfg
 	}
 	s.mu.Unlock()
+	if savePath != "" {
+		_ = SaveRuntimeConfig(savePath, cfgCopy)
+	}
 	s.ApplyAnimGraph()
 	s.notifyDirty()
 }
@@ -136,6 +146,12 @@ func (s *Stage) SetBehaviorWithFlip(beh string, flipX bool) {
 	s.mu.Lock()
 	s.behavior = beh
 	s.behaviorFlipX = flipX
+	s.inTouchReaction = false
+	if strings.HasPrefix(beh, "peek_") {
+		s.nextPeekChatterAt = time.Now().Add(time.Duration(3+s.rng.Intn(4)) * time.Second)
+	} else {
+		s.nextPeekChatterAt = time.Time{}
+	}
 	if beh == "home" && s.serverState != "" && s.serverState != schema.StateDone {
 		s.displayState = s.serverState
 	}
@@ -465,6 +481,17 @@ func hitMatches(hb *avatar.HitboxConfig, u, v float64) bool {
 // HandlePoke evaluates a user click at normalized UV coordinates, plays the matching hitbox
 // reaction clip, shows a non-repeating dialogue bubble, and checks optional overpoke thresholds.
 func (s *Stage) HandlePoke(u, v float64) (zoneID string, triggered bool) {
+	s.mu.RLock()
+	curBeh := s.behavior
+	curSt := s.displayState
+	s.mu.RUnlock()
+	if strings.HasPrefix(curBeh, "peek_") && curSt == schema.StateIdle {
+		if s.triggerPeekChatterLocked(time.Now(), true) {
+			return "peek", true
+		}
+		return "", false
+	}
+
 	hb, ok := s.HitTestUV(u, v)
 	if !ok {
 		return "", false
@@ -499,7 +526,10 @@ func (s *Stage) HandlePoke(u, v float64) (zoneID string, triggered bool) {
 	s.mu.Unlock()
 
 	if overpoked && p != nil {
-		s.showDialogueFromPool("touch:overpoked", p.Dialogues.Touch["overpoked"], "chat", "", 4800*time.Millisecond)
+		s.mu.RLock()
+		dlg := s.resolveDialoguesLocked(p)
+		s.mu.RUnlock()
+		s.showDialogueFromPool("touch:overpoked", dlg.Touch["overpoked"], "chat", "", 4800*time.Millisecond)
 		if postCb != nil && p.Config.Interaction.OverpokeAction != "" {
 			postCb(p.Config.Interaction.OverpokeAction, 2200*time.Millisecond)
 		}
@@ -532,7 +562,10 @@ func (s *Stage) HandlePoke(u, v float64) (zoneID string, triggered bool) {
 				})
 			}
 		}
-		s.showDialogueFromPool("touch:"+hb.ID, p.Dialogues.Touch[hb.ID], "chat", "", 4600*time.Millisecond)
+		s.mu.RLock()
+		dlg := s.resolveDialoguesLocked(p)
+		s.mu.RUnlock()
+		s.showDialogueFromPool("touch:"+hb.ID, dlg.Touch[hb.ID], "chat", "", 4600*time.Millisecond)
 	}
 	return hb.ID, true
 }
@@ -542,7 +575,8 @@ func (s *Stage) HandlePoke(u, v float64) (zoneID string, triggered bool) {
 func (s *Stage) MaybeTriggerWorkingThought(now time.Time) bool {
 	s.mu.Lock()
 	p := s.pack
-	eligible := p != nil && len(p.Dialogues.WorkingThoughts) > 0 &&
+	dlg := s.resolveDialoguesLocked(p)
+	eligible := p != nil && len(dlg.WorkingThoughts) > 0 &&
 		s.displayState == schema.StateWorking &&
 		s.behavior == "home" &&
 		!s.bubble.Visible &&
@@ -554,11 +588,97 @@ func (s *Stage) MaybeTriggerWorkingThought(now time.Time) bool {
 		return false
 	}
 	s.nextThoughtAt = now.Add(time.Duration(24+s.rng.Intn(19)) * time.Second)
-	thoughts := p.Dialogues.WorkingThoughts
+	thoughts := dlg.WorkingThoughts
 	s.mu.Unlock()
 
 	s.showDialogueFromPool("working_thoughts", thoughts, "chat", "", 3800*time.Millisecond)
 	return true
+}
+
+func peekPoolKeyForBehavior(beh string) string {
+	switch beh {
+	case "peek_right", "peek_left":
+		return "side"
+	case "peek_window_top":
+		return "window_top"
+	case "peek_bottom":
+		return "bottom"
+	default:
+		return ""
+	}
+}
+
+func (s *Stage) peekChatterIntervalLocked() time.Duration {
+	switch s.cfg.IdleFrequency {
+	case "quiet":
+		return time.Duration(85+s.rng.Intn(55)) * time.Second
+	case "normal":
+		return time.Duration(22+s.rng.Intn(18)) * time.Second
+	case "lively":
+		return time.Duration(12+s.rng.Intn(12)) * time.Second
+	default: // relaxed
+		return time.Duration(38+s.rng.Intn(30)) * time.Second
+	}
+}
+
+func (s *Stage) selectPeekDialoguePoolLocked(dlg avatar.DialoguesConfig, beh string) (string, []avatar.DialogueEntry) {
+	key := peekPoolKeyForBehavior(beh)
+	if key != "" && len(dlg.Peek[key]) > 0 {
+		return "peek:" + key, dlg.Peek[key]
+	}
+	if len(dlg.Peek["any"]) > 0 {
+		return "peek:any", dlg.Peek["any"]
+	}
+	if len(dlg.Peek["side"]) > 0 {
+		return "peek:side", dlg.Peek["side"]
+	}
+	if len(dlg.WorkingThoughts) > 0 {
+		return "working_thoughts", dlg.WorkingThoughts
+	}
+	return "", nil
+}
+
+func (s *Stage) triggerPeekChatterLocked(now time.Time, force bool) bool {
+	s.mu.Lock()
+	p := s.pack
+	beh := s.behavior
+	st := s.displayState
+	if p == nil || st != schema.StateIdle || !strings.HasPrefix(beh, "peek_") {
+		s.mu.Unlock()
+		return false
+	}
+	if !force {
+		if s.bubble.Visible {
+			s.mu.Unlock()
+			return false
+		}
+		if s.nextPeekChatterAt.IsZero() {
+			s.nextPeekChatterAt = now.Add(time.Duration(3+s.rng.Intn(4)) * time.Second)
+			s.mu.Unlock()
+			return false
+		}
+		if now.Before(s.nextPeekChatterAt) {
+			s.mu.Unlock()
+			return false
+		}
+	}
+	dlg := s.resolveDialoguesLocked(p)
+	poolName, pool := s.selectPeekDialoguePoolLocked(dlg, beh)
+	if len(pool) == 0 {
+		s.mu.Unlock()
+		return false
+	}
+	s.nextPeekChatterAt = now.Add(s.peekChatterIntervalLocked())
+	s.mu.Unlock()
+
+	s.showDialogueFromPool(poolName, pool, "chat", "", 4800*time.Millisecond)
+	return true
+}
+
+// MaybeTriggerPeekThought pops occasional random chatter lines while the avatar is hanging on
+// a screen edge, window top, or taskbar, paced cleanly by RuntimeConfig.IdleFrequency.
+func (s *Stage) MaybeTriggerPeekThought(now time.Time) bool {
+	return s.triggerPeekChatterLocked(now, false)
 }
 
 // JumpToSession delegates host navigation cleanly to the platform HostNavigator.
@@ -571,35 +691,40 @@ func (s *Stage) JumpToSession(sess schema.SessionSnapshot) {
 	}
 }
 
+func (s *Stage) resolveDialoguesLocked(p *avatar.Pack) avatar.DialoguesConfig {
+	if p == nil {
+		return avatar.DialoguesConfig{}
+	}
+	lang := strings.TrimSpace(s.cfg.Language)
+	if lang == "" {
+		for _, env := range []string{"AAF_LANG", "LC_ALL", "LANG"} {
+			if v := strings.TrimSpace(os.Getenv(env)); v != "" {
+				lang = v
+				break
+			}
+		}
+	}
+	return p.DialoguesForLocale(lang)
+}
+
 func (s *Stage) triggerStateFeedback(ev schema.FlowEvent) {
 	s.mu.RLock()
 	p := s.pack
+	dlg := s.resolveDialoguesLocked(p)
 	s.mu.RUnlock()
 
 	st := schema.NormalizeState(string(ev.State))
 	switch st {
 	case schema.StateDone:
-		var pool []avatar.DialogueEntry
-		if p != nil {
-			pool = p.Dialogues.States["done"]
-		}
-		s.showDialogueFromPool("state:done", pool, "done", ev.Detail, 5600*time.Millisecond)
+		s.showDialogueFromPool("state:done", dlg.States["done"], "done", ev.Detail, 5600*time.Millisecond)
 	case schema.StateAsking:
-		var pool []avatar.DialogueEntry
-		if p != nil {
-			pool = p.Dialogues.States["asking"]
-		}
 		body := ev.Question
 		if body == "" {
 			body = ev.Detail
 		}
-		s.showDialogueFromPoolWithOptions("state:asking", pool, "asking", body, ev.Options, 0)
+		s.showDialogueFromPoolWithOptions("state:asking", dlg.States["asking"], "asking", body, ev.Options, 0)
 	case schema.StateError:
-		var pool []avatar.DialogueEntry
-		if p != nil {
-			pool = p.Dialogues.States["error"]
-		}
-		s.showDialogueFromPool("state:error", pool, "error", ev.Detail, 9000*time.Millisecond)
+		s.showDialogueFromPool("state:error", dlg.States["error"], "error", ev.Detail, 9000*time.Millisecond)
 	default:
 		s.HideBubble()
 	}
@@ -627,9 +752,10 @@ func (s *Stage) showDialogueFromPoolWithOptions(poolKey string, entries []avatar
 		hasPicked = true
 	}
 
+	dlg := s.resolveDialoguesLocked(p)
 	subProb := 0.10
-	if p != nil && p.Dialogues.SubProbability > 0 {
-		subProb = p.Dialogues.SubProbability
+	if p != nil && dlg.SubProbability > 0 {
+		subProb = dlg.SubProbability
 	}
 	playSub := hasPicked && (picked.Sub != "" || picked.SubAudio != "") && s.rng.Float64() < subProb
 

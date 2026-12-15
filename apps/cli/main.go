@@ -21,6 +21,7 @@ import (
 	"github.com/WittyRyuji/AgentAvatarFramework/adapters/workbuddy"
 	"github.com/WittyRyuji/AgentAvatarFramework/core/avatar"
 	"github.com/WittyRyuji/AgentAvatarFramework/core/schema"
+	"github.com/WittyRyuji/AgentAvatarFramework/core/stage"
 )
 
 const cliVersion = "0.2.0"
@@ -51,6 +52,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdMCP(args[1:], stdin, stdout, stderr)
 	case "pack":
 		return cmdPack(args[1:], stdout, stderr)
+	case "config":
+		return cmdConfig(args[1:], stdout, stderr)
+	case "behavior":
+		return cmdBehavior(args[1:], stdout, stderr)
 	case "install":
 		return cmdInstall(args[1:], stdout, stderr)
 	default:
@@ -69,6 +74,8 @@ Usage:
   aaf hook     <antigravity|codex|codex-notify|workbuddy|dsh> [event_name] [json_arg]
   aaf mcp      --adapter <antigravity|codex|workbuddy|dsh|custom> [--label ...] [--host-exe ...]
   aaf pack     <list|activate <id>|validate <dir-or-.aafpack>>
+  aaf config   [--peek-side <px>] [--peek-window-top <px>] [--peek-taskbar <px>] [--reset] [--json]
+  aaf behavior <home|stroll|peek_side|peek_left|peek_right|peek_window_top|peek_bottom>
   aaf install  <antigravity|codex|workbuddy|dsh|all> [--out <dir>] [--bin <aaf-exe-path>]
 `)
 }
@@ -507,5 +514,131 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "  - %s\n", f)
 		}
 	}
+	return 0
+}
+
+func cmdConfig(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("config", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	disc := fs.String("discovery", "", "Path to runtime.json")
+	cfgPath := fs.String("config", "", "Path to config.toml (offline fallback)")
+	peekSide := fs.Int("peek-side", 0, "Mirrored horizontal pixel offset for side peeks (+px tucks deeper into edge: right +px / left -px; -px pulls inward)")
+	peekTop := fs.Int("peek-window-top", 0, "Vertical pixel offset for window-top peek (+px down, -px up)")
+	peekTaskbar := fs.Int("peek-taskbar", 0, "Vertical pixel offset for taskbar peek (+px down, -px up)")
+	reset := fs.Bool("reset", false, "Reset all 3 peek pixel offsets to 0")
+	jsonOut := fs.Bool("json", false, "Output raw JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+
+	patch := map[string]any{}
+	if *reset {
+		patch["peekSideOffsetPx"] = 0
+		patch["peekWindowTopOffsetPx"] = 0
+		patch["peekTaskbarOffsetPx"] = 0
+	}
+	if setFlags["peek-side"] {
+		patch["peekSideOffsetPx"] = stage.ClampPeekOffsetPx(*peekSide)
+	}
+	if setFlags["peek-window-top"] {
+		patch["peekWindowTopOffsetPx"] = stage.ClampPeekOffsetPx(*peekTop)
+	}
+	if setFlags["peek-taskbar"] {
+		patch["peekTaskbarOffsetPx"] = stage.ClampPeekOffsetPx(*peekTaskbar)
+	}
+
+	// Prefer talking to live aaf-runtime so desktop window repositions immediately.
+	if cli, _, err := common.DiscoverClient(*disc, 1200*time.Millisecond); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		defer cancel()
+		var (
+			res  map[string]any
+			rErr error
+		)
+		if len(patch) > 0 {
+			res, rErr = cli.UpdateConfig(ctx, patch)
+		} else {
+			res, rErr = cli.GetConfig(ctx)
+		}
+		if rErr == nil {
+			if *jsonOut {
+				_ = json.NewEncoder(stdout).Encode(res)
+				return 0
+			}
+			fmt.Fprintf(stdout, "AAF Runtime Config (live: %s)\n", cli.BaseURL)
+			fmt.Fprintf(stdout, "  peek_side_offset_px       : %v (effective: %v px; right +%v / left -%v)\n",
+				res["peekSideOffsetPx"], res["effectiveSideOffsetPx"], res["effectiveSideOffsetPx"], res["effectiveSideOffsetPx"])
+			fmt.Fprintf(stdout, "  peek_window_top_offset_px : %v (effective: %v px; +down / -up)\n",
+				res["peekWindowTopOffsetPx"], res["effectiveWindowTopOffsetPx"])
+			fmt.Fprintf(stdout, "  peek_taskbar_offset_px    : %v (effective: %v px; +down / -up)\n",
+				res["peekTaskbarOffsetPx"], res["effectiveTaskbarOffsetPx"])
+			return 0
+		}
+	}
+
+	// Offline fallback: read/write config.toml directly.
+	path := strings.TrimSpace(*cfgPath)
+	if path == "" {
+		path = stage.DefaultConfigPath()
+	}
+	cfg := stage.LoadRuntimeConfig(path)
+	if len(patch) > 0 {
+		if v, ok := patch["peekSideOffsetPx"].(int); ok {
+			cfg.PeekSideOffsetPx = v
+		}
+		if v, ok := patch["peekWindowTopOffsetPx"].(int); ok {
+			cfg.PeekWindowTopOffsetPx = v
+		}
+		if v, ok := patch["peekTaskbarOffsetPx"].(int); ok {
+			cfg.PeekTaskbarOffsetPx = v
+		}
+		if err := stage.SaveRuntimeConfig(path, cfg); err != nil {
+			fmt.Fprintf(stderr, "save config %s failed: %v\n", path, err)
+			return 1
+		}
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(map[string]any{
+			"path":                  path,
+			"peekSideOffsetPx":      cfg.PeekSideOffsetPx,
+			"peekWindowTopOffsetPx": cfg.PeekWindowTopOffsetPx,
+			"peekTaskbarOffsetPx":   cfg.PeekTaskbarOffsetPx,
+		})
+		return 0
+	}
+	fmt.Fprintf(stdout, "AAF Config (offline: %s)\n", path)
+	fmt.Fprintf(stdout, "  peek_side_offset_px       : %d px (right +%d / left -%d)\n", cfg.PeekSideOffsetPx, cfg.PeekSideOffsetPx, cfg.PeekSideOffsetPx)
+	fmt.Fprintf(stdout, "  peek_window_top_offset_px : %d px (+down / -up)\n", cfg.PeekWindowTopOffsetPx)
+	fmt.Fprintf(stdout, "  peek_taskbar_offset_px    : %d px (+down / -up)\n", cfg.PeekTaskbarOffsetPx)
+	return 0
+}
+
+func cmdBehavior(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "usage: aaf behavior <home|stroll|peek_side|peek_left|peek_right|peek_window_top|peek_bottom>")
+		return 2
+	}
+	beh := strings.ToLower(strings.TrimSpace(args[0]))
+	fs := flag.NewFlagSet("behavior", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	disc := fs.String("discovery", "", "Path to runtime.json")
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	cli, _, err := common.DiscoverClient(*disc, 1200*time.Millisecond)
+	if err != nil {
+		fmt.Fprintf(stderr, "AAF runtime not running or unreachable: %v\n", err)
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	if _, err := cli.TriggerBehavior(ctx, beh); err != nil {
+		fmt.Fprintf(stderr, "POST /v1/behavior failed: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Triggered behavior: %s\n", beh)
 	return 0
 }
