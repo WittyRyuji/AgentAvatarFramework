@@ -452,3 +452,60 @@ func TestDetectCharacterHeadTopFrac(t *testing.T) {
 		t.Fatalf("expected detected headTopFrac ~0.344 (ignoring 2px wisp at 0.116), got %.3f", frac)
 	}
 }
+
+func TestClipboardSnapshotRestoreRoundTrip(t *testing.T) {
+	orig := snapshotClipboard()
+	defer restoreClipboardSnapshot(orig)
+
+	const marker = "AAFClipboardRoundTrip测试_98765"
+	if !setClipboardTextRetry(marker) {
+		t.Skip("clipboard unavailable in headless/locked test session")
+	}
+	snap := snapshotClipboard()
+	if !snap.ok || len(snap.items) == 0 {
+		t.Fatalf("expected non-empty clipboard snapshot, got %+v", snap)
+	}
+	if !setClipboardTextRetry("temporary-palette-query") {
+		t.Fatal("failed to set temporary clipboard text")
+	}
+	restoreClipboardSnapshot(snap)
+
+	after := snapshotClipboard()
+	if !after.ok || len(after.items) == 0 {
+		t.Fatalf("expected restored clipboard snapshot, got %+v", after)
+	}
+	var found bool
+	for _, it := range after.items {
+		if it.format == cfUnicodeText && len(it.data) >= 2 {
+			u16 := make([]uint16, len(it.data)/2)
+			for i := range u16 {
+				u16[i] = uint16(it.data[2*i]) | uint16(it.data[2*i+1])<<8
+			}
+			for len(u16) > 0 && u16[len(u16)-1] == 0 {
+				u16 = u16[:len(u16)-1]
+			}
+			runes := make([]rune, len(u16))
+			for i, c := range u16 {
+				runes[i] = rune(c)
+			}
+			if string(runes) == marker {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("restored clipboard did not contain marker %q", marker)
+	}
+}
+
+func TestUIAHyperlinkMatchingHelpers(t *testing.T) {
+	if !uiaURLMatchesSuffix("http://127.0.0.1:55729/c/c6fc379a-aa8f-4e77-89e4-951c35e84766", "/c/c6fc379a-aa8f-4e77-89e4-951c35e84766") {
+		t.Fatal("expected exact UUID suffix match")
+	}
+	if uiaURLMatchesSuffix("http://127.0.0.1:55729/c/abc12345", "/c/abc123") {
+		t.Fatal("must not prefix-match a different UUID")
+	}
+	if !uiaLinkNameMatchesTitle("MCP Iris Session Switching Bug", "MCP Iris Session Switching …") {
+		t.Fatal("expected truncated title prefix match against full UIA link name")
+	}
+}

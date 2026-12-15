@@ -42,8 +42,17 @@ func ParseHookWithEnv(cliEventName string, stdinRaw []byte, lsAddr, csrfToken st
 		return schema.Event{}, false
 	}
 
-	// Enrich conversation title from Antigravity's loopback LS if title is missing/generic.
-	if ev.SessionID != "" && ev.SessionID != "_default" && isGenericTitle(ev.Title) {
+	// Attach Antigravity's accessibility hyperlink suffix so Windows UIA can invoke the exact
+	// conversation by UUID (~35ms, zero keystrokes/clipboard) before falling back to Ctrl+K.
+	if ev.JumpAction != nil && ev.SessionID != "" && ev.SessionID != "_default" {
+		ev.JumpAction.TargetURLSuffix = "/c/" + ev.SessionID
+	}
+
+	// Enrich conversation title from Antigravity's loopback LS whenever the hook payload did not
+	// already provide an explicit non-generic conversation title (so CWD workspace fallbacks never
+	// block authoritative LS titles).
+	explicitTitle := common.FirstString(payload, "title", "conversation_title", "session_title")
+	if ev.SessionID != "" && ev.SessionID != "_default" && (isGenericTitle(explicitTitle) || isGenericTitle(ev.Title)) {
 		if resolved := LookupConversationTitle(lsAddr, csrfToken, ev.SessionID); resolved != "" {
 			ev.Title = resolved
 			if ev.JumpAction != nil {

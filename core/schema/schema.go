@@ -68,10 +68,11 @@ type JumpAction struct {
 	URL         string         `json:"url,omitempty" doc:"Loopback URL for http_callback"`
 	Body        map[string]any `json:"body,omitempty" doc:"Optional JSON body posted for http_callback"`
 	URI         string         `json:"uri,omitempty" doc:"Deep-link URI for uri strategy (non-file scheme)"`
-	HostPID     int            `json:"hostPid,omitempty" doc:"Target host process PID for window_focus"`
-	HostExe     string         `json:"hostExe,omitempty" doc:"Target executable basename (e.g. antigravity.exe, codex.exe)"`
-	WindowTitle string         `json:"windowTitle,omitempty" doc:"Expected conversation/window title hint"`
-	Palette     *PaletteJump   `json:"palette,omitempty" doc:"Optional quick-switcher shortcut flow"`
+	HostPID         int            `json:"hostPid,omitempty" doc:"Target host process PID for window_focus"`
+	HostExe         string         `json:"hostExe,omitempty" doc:"Target executable basename (e.g. antigravity.exe, codex.exe)"`
+	WindowTitle     string         `json:"windowTitle,omitempty" doc:"Expected conversation/window title hint"`
+	TargetURLSuffix string         `json:"targetUrlSuffix,omitempty" doc:"Optional accessibility hyperlink URL suffix (e.g. /c/<sessionId>) for direct zero-keystroke invocation"`
+	Palette         *PaletteJump   `json:"palette,omitempty" doc:"Optional quick-switcher shortcut flow"`
 }
 
 // ValidationIssue mirrors FastAPI's structured 422 validation error item.

@@ -20,6 +20,27 @@ func TestCodexHooksAndLegacyNotify(t *testing.T) {
 	if !ok || ev.State != schema.StateAsking || ev.SourceLabel != "Codex" || ev.Title != "WittyWorkGo" {
 		t.Fatalf("unexpected PermissionRequest event: %+v (ok=%v)", ev, ok)
 	}
+	if ev.JumpAction == nil || ev.JumpAction.Type != schema.JumpURI || ev.JumpAction.URI != "codex://threads/cx-1" {
+		t.Fatalf("expected codex://threads/cx-1 JumpURI, got %+v", ev.JumpAction)
+	}
+
+	// 1b. Thread title resolution from ~/.codex/session_index.jsonl overrides CWD fallback.
+	fakeCodexHome := t.TempDir()
+	indexContent := `{"id":"cx-real-99","thread_name":"旧标题","updated_at":"2026-12-15T10:00:00Z"}` + "\n" +
+		`{"id":"cx-real-99","thread_name":"测试 GPT","updated_at":"2026-12-15T14:58:23Z"}` + "\n"
+	if err := os.WriteFile(filepath.Join(fakeCodexHome, "session_index.jsonl"), []byte(indexContent), 0o644); err != nil {
+		t.Fatalf("write session_index.jsonl: %v", err)
+	}
+	evIdx, ok := ParseHookWithCodexHome("Stop", []byte(`{
+		"session_id": "cx-real-99",
+		"cwd": "D:\\Development\\AgentAvatarFramework"
+	}`), fakeCodexHome)
+	if !ok || evIdx.Title != "测试 GPT" {
+		t.Fatalf("expected thread_name '测试 GPT' from session_index.jsonl, got %+v (ok=%v)", evIdx, ok)
+	}
+	if evIdx.JumpAction == nil || evIdx.JumpAction.Type != schema.JumpURI || evIdx.JumpAction.URI != "codex://threads/cx-real-99" {
+		t.Fatalf("expected codex://threads/cx-real-99 JumpURI, got %+v", evIdx.JumpAction)
+	}
 
 	// 2. Regression: SessionEnd fires ~230ms after Stop in real Codex 0.177.1 and must NOT clobber DoneDebounce.
 	if _, ok := ParseHook("SessionEnd", []byte(`{"session_id":"cx-1","hook_event_name":"SessionEnd","reason":"other"}`)); ok {

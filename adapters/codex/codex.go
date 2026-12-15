@@ -4,6 +4,7 @@
 package codex
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -18,12 +19,17 @@ import (
 const (
 	AdapterID   = "codex"
 	SourceLabel = "Codex"
-	HostExe     = "Codex.exe"
+	HostExe     = "ChatGPT.exe"
 )
 
 // ParseHook parses a modern Codex ~/.codex/hooks.json stdin JSON payload
 // (SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PermissionRequest, Stop, SessionEnd).
 func ParseHook(cliEventName string, stdinRaw []byte) (schema.Event, bool) {
+	return ParseHookWithCodexHome(cliEventName, stdinRaw, defaultCodexHome())
+}
+
+// ParseHookWithCodexHome allows deterministic testing of Codex session_index.jsonl title resolution.
+func ParseHookWithCodexHome(cliEventName string, stdinRaw []byte, codexHome string) (schema.Event, bool) {
 	payload := common.ParseJSONMap(stdinRaw)
 	// Codex uses thread-id / thread_id or session_id; normalize hyphenated keys transparently.
 	if _, ok := payload["thread_id"]; !ok {
@@ -31,16 +37,26 @@ func ParseHook(cliEventName string, stdinRaw []byte) (schema.Event, bool) {
 			payload["thread_id"] = tid
 		}
 	}
-	return common.NormalizeLifecycleHook(common.HookMappingOptions{
+	ev, ok := common.NormalizeLifecycleHook(common.HookMappingOptions{
 		AdapterID:   AdapterID,
 		SourceLabel: SourceLabel,
 		HostExe:     HostExe,
 	}, cliEventName, payload)
+	if !ok {
+		return schema.Event{}, false
+	}
+	enrichCodexEvent(&ev, payload, codexHome)
+	return ev, true
 }
 
 // ParseNotify parses Codex's legacy ~/.codex/config.toml `notify = [...]` final CLI JSON argument
 // (typically {"type": "agent-turn-complete", "thread-id": "...", "cwd": "...", "last-assistant-message": "..."}).
 func ParseNotify(jsonArg string) (schema.Event, bool) {
+	return ParseNotifyWithCodexHome(jsonArg, defaultCodexHome())
+}
+
+// ParseNotifyWithCodexHome allows deterministic testing of legacy notify parsing with custom codexHome.
+func ParseNotifyWithCodexHome(jsonArg, codexHome string) (schema.Event, bool) {
 	payload := common.ParseJSONMap([]byte(jsonArg))
 	if len(payload) == 0 {
 		return schema.Event{}, false
@@ -62,18 +78,88 @@ func ParseNotify(jsonArg string) (schema.Event, bool) {
 	if !ok {
 		return schema.Event{}, false
 	}
-	// If title fell back to generic and input-messages exists, use first prompt snippet as readable title.
+	enrichCodexEvent(&ev, payload, codexHome)
+	// If title still fell back to generic and input-messages exists, use first prompt snippet as readable title.
 	if ev.Title == "Codex 会话" {
 		if msgs, ok := payload["input-messages"].([]any); ok && len(msgs) > 0 {
 			if first, ok := msgs[0].(string); ok && strings.TrimSpace(first) != "" {
 				ev.Title = common.TruncateRunes(first, 32)
-				if ev.JumpAction != nil {
+				if ev.JumpAction != nil && ev.JumpAction.Type == schema.JumpWindowFocus {
 					ev.JumpAction.WindowTitle = ev.Title
 				}
 			}
 		}
 	}
 	return ev, true
+}
+
+func defaultCodexHome() string {
+	if env := strings.TrimSpace(os.Getenv("CODEX_HOME")); env != "" {
+		return env
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".codex")
+}
+
+func enrichCodexEvent(ev *schema.Event, payload map[string]any, codexHome string) {
+	if ev == nil || ev.SessionID == "" || ev.SessionID == "_default" {
+		return
+	}
+	// Official OpenAI Codex Desktop deep link (registered as `codex://` protocol in AppxManifest.xml)
+	// focuses the app and switches directly to the exact thread UUID.
+	ev.JumpAction = &schema.JumpAction{
+		Type: schema.JumpURI,
+		URI:  "codex://threads/" + ev.SessionID,
+	}
+	// Resolve authoritative thread_name from ~/.codex/session_index.jsonl unless hook payload
+	// already provided an explicit title.
+	explicitTitle := common.FirstString(payload, "title", "conversation_title", "session_title")
+	if explicitTitle == "" {
+		if threadTitle := LookupThreadTitle(codexHome, ev.SessionID); threadTitle != "" {
+			ev.Title = common.TruncateRunes(threadTitle, 36)
+		}
+	}
+}
+
+// LookupThreadTitle reads the latest thread_name for sessionID from <codexHome>/session_index.jsonl.
+func LookupThreadTitle(codexHome, sessionID string) string {
+	dir := strings.TrimSpace(codexHome)
+	id := strings.TrimSpace(sessionID)
+	if dir == "" || id == "" || id == "_default" {
+		return ""
+	}
+	f, err := os.Open(filepath.Join(dir, "session_index.jsonl"))
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+
+	// Tail-read up to 512KB so large historical indexes stay sub-millisecond.
+	const maxTailBytes int64 = 512 * 1024
+	if st, err := f.Stat(); err == nil && st.Size() > maxTailBytes {
+		_, _ = f.Seek(st.Size()-maxTailBytes, 0)
+	}
+
+	var latest string
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 16*1024), 256*1024)
+	for sc.Scan() {
+		line := sc.Bytes()
+		if !bytes.Contains(line, []byte(id)) {
+			continue
+		}
+		var rec struct {
+			ID         string `json:"id"`
+			ThreadName string `json:"thread_name"`
+		}
+		if json.Unmarshal(line, &rec) == nil && rec.ID == id && strings.TrimSpace(rec.ThreadName) != "" {
+			latest = strings.TrimSpace(rec.ThreadName)
+		}
+	}
+	return latest
 }
 
 // WriteConfigBundle writes ready-to-use Codex hooks.json and config.toml snippet files.

@@ -8,9 +8,9 @@ import (
 	"github.com/WittyRyuji/AgentAvatarFramework/core/schema"
 )
 
-// ParseJSONMap parses arbitrary JSON hook payloads safely without failing on empty input.
+// ParseJSONMap parses arbitrary JSON hook payloads safely without failing on empty input or UTF-8 BOM.
 func ParseJSONMap(raw []byte) map[string]any {
-	trimmed := strings.TrimSpace(string(raw))
+	trimmed := strings.TrimSpace(strings.TrimPrefix(string(raw), "\uFEFF"))
 	if trimmed == "" {
 		return map[string]any{}
 	}
@@ -143,18 +143,18 @@ type HookMappingOptions struct {
 func NormalizeLifecycleHook(opts HookMappingOptions, cliEventName string, payload map[string]any) (schema.Event, bool) {
 	evName := strings.TrimSpace(cliEventName)
 	if evName == "" {
-		evName = FirstString(payload, "hook_event_name", "event", "hook_event", "type")
+		evName = FirstString(payload, "hook_event_name", "hookEventName", "event", "hook_event", "type")
 	}
 	low := strings.ToLower(strings.TrimSpace(evName))
 	if low == "" {
 		return schema.Event{}, false
 	}
 
-	sessionID := FirstString(payload, "conversation_id", "session_id", "thread_id", "chat_id", "task_id")
+	sessionID := FirstString(payload, "conversation_id", "conversationId", "session_id", "sessionId", "thread_id", "chat_id", "task_id")
 	if sessionID == "" {
 		sessionID = "_default"
 	}
-	parentID := FirstString(payload, "parent_session_id", "parent_conversation_id")
+	parentID := FirstString(payload, "parent_session_id", "parent_conversation_id", "parentConversationId")
 	subagentID := FirstString(payload, "subagent_id", "agent_id")
 	if subagentID != "" && parentID == "" && sessionID != "_default" && subagentID != sessionID {
 		parentID = sessionID

@@ -53,4 +53,23 @@ func TestAntigravityHookAndLSTitleResolution(t *testing.T) {
 	if err != nil || len(written) != 3 {
 		t.Fatalf("WritePluginBundle failed: err=%v files=%v", err, written)
 	}
+
+	// Ensure CWD workspace fallback never blocks authoritative LS title resolution,
+	// and camelCase conversationId is recognized.
+	ev2, ok := ParseHookWithEnv("Stop", []byte(`{
+		"conversationId": "conv-cwd-1",
+		"cwd": "D:\\Development\\AgentAvatarFramework"
+	}`), lsAddr, "csrf-secret")
+	if !ok {
+		t.Fatalf("expected valid stop event with camelCase conversationId")
+	}
+	if ev2.SessionID != "conv-cwd-1" || ev2.Title != "AAF Phase 3 Adapters" {
+		t.Fatalf("expected LS title to override CWD fallback, got session=%q title=%q", ev2.SessionID, ev2.Title)
+	}
+	if ev2.JumpAction == nil || ev2.JumpAction.Palette == nil || ev2.JumpAction.Palette.Query != "AAF Phase 3 Adapters" {
+		t.Fatalf("expected Palette.Query updated to LS title, got %+v", ev2.JumpAction)
+	}
+	if ev2.JumpAction.TargetURLSuffix != "/c/conv-cwd-1" {
+		t.Fatalf("expected TargetURLSuffix '/c/conv-cwd-1', got %q", ev2.JumpAction.TargetURLSuffix)
+	}
 }
