@@ -98,3 +98,29 @@ func TestMCPStdioServerLifecycleAndTools(t *testing.T) {
 		t.Fatalf("expected WorkBuddy asking state in eventflow, got %+v", cur)
 	}
 }
+
+func TestProjectNameFromCWD(t *testing.T) {
+	tests := []struct {
+		name string
+		cwd  string
+		want string
+	}{
+		{name: "windows path", cwd: `D:\Development\WittyWorkGo`, want: "WittyWorkGo"},
+		{name: "windows trailing backslash", cwd: `D:\Development\WittyWorkGo\`, want: "WittyWorkGo"},
+		{name: "posix path", cwd: "/home/runner/work/AgentAvatarFramework", want: "AgentAvatarFramework"},
+		{name: "posix trailing slash", cwd: "/Users/ryuji/dev/aaf/", want: "aaf"},
+		{name: "unc path", cwd: `\\fileserver\team\MyProject`, want: "MyProject"},
+		{name: "windows drive root", cwd: `D:\`, want: ""},
+		{name: "windows bare drive", cwd: `C:`, want: ""},
+		{name: "posix root", cwd: "/", want: ""},
+		{name: "dot", cwd: ".", want: ""},
+		{name: "empty", cwd: "   ", want: ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ProjectNameFromCWD(tc.cwd); got != tc.want {
+				t.Fatalf("ProjectNameFromCWD(%q) = %q, want %q", tc.cwd, got, tc.want)
+			}
+		})
+	}
+}

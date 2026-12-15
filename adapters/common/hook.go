@@ -2,7 +2,7 @@ package common
 
 import (
 	"encoding/json"
-	"path/filepath"
+	"path"
 	"strings"
 
 	"github.com/WittyRyuji/AgentAvatarFramework/core/schema"
@@ -67,14 +67,16 @@ func TruncateRunes(s string, maxRunes int) string {
 	return strings.TrimSpace(string(r[:maxRunes-1])) + "…"
 }
 
-// ProjectNameFromCWD derives a readable fallback session title from a working directory path.
+// ProjectNameFromCWD derives a readable fallback session title from a working directory path,
+// handling both Windows ("D:\Repo\App") and POSIX ("/home/user/app") paths identically on every OS.
 func ProjectNameFromCWD(cwd string) string {
 	c := strings.TrimSpace(cwd)
 	if c == "" {
 		return ""
 	}
-	base := filepath.Base(filepath.Clean(c))
-	if base == "" || base == "." || base == "/" || base == `\` {
+	normalized := strings.ReplaceAll(c, `\`, `/`)
+	base := path.Base(path.Clean(normalized))
+	if base == "" || base == "." || base == "/" || strings.HasSuffix(base, ":") {
 		return ""
 	}
 	return TruncateRunes(base, 28)
