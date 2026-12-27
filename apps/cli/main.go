@@ -494,7 +494,7 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 			files, err = antigravity.WritePluginBundle(sub, aafBin)
 		case "codex":
 			sub = filepath.Join(baseOut, "codex")
-			files, err = codex.WriteConfigBundle(sub, aafBin)
+			files, err = codex.WritePluginBundle(sub, aafBin)
 		case "workbuddy", "wb":
 			sub = filepath.Join(baseOut, "workbuddy", "aaf-companion")
 			files, err = workbuddy.WritePluginBundle(sub, aafBin)
@@ -512,6 +512,11 @@ func cmdInstall(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "[%s] generated %d file(s) in %s:\n", t, len(files), sub)
 		for _, f := range files {
 			fmt.Fprintf(stdout, "  - %s\n", f)
+		}
+		if t == "codex" {
+			fmt.Fprintf(stdout, "Register: codex plugin marketplace add %q\n", filepath.ToSlash(sub))
+			fmt.Fprintln(stdout, "Install:  codex plugin add aaf-codex@agent-avatar-framework")
+			fmt.Fprintln(stdout, "Then restart Codex Desktop and review the plugin in Settings > Hooks.")
 		}
 	}
 	return 0

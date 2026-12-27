@@ -90,8 +90,10 @@ func TestCLIEndToEndAllFourADEsAndPackValidation(t *testing.T) {
 	for _, rel := range []string{
 		filepath.Join("antigravity", "hooks.json"),
 		filepath.Join("antigravity", "mcp.json"),
-		filepath.Join("codex", "hooks.json"),
-		filepath.Join("codex", "codex_config_snippet.toml"),
+		filepath.Join("codex", ".agents", "plugins", "marketplace.json"),
+		filepath.Join("codex", "aaf-codex", ".codex-plugin", "plugin.json"),
+		filepath.Join("codex", "aaf-codex", "hooks", "hooks.json"),
+		filepath.Join("codex", "aaf-codex", "scripts", "hook.ps1"),
 		filepath.Join("workbuddy", "aaf-companion", "hooks", "hooks.json"),
 		filepath.Join("workbuddy", "aaf-companion", "settings_hooks_snippet.json"),
 		filepath.Join("workbuddy", "aaf-companion", "workbuddy_mcp.json"),

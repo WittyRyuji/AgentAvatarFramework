@@ -26,7 +26,7 @@ jobs:
           $stage = Join-Path $env:RUNNER_TEMP 'aaf-release'
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item bin/aaf.exe, bin/aaf-runtime.exe, bin/aaf-studio.exe, bin/SHA256SUMS.txt $stage
-          Copy-Item scripts/install.ps1, scripts/uninstall.ps1, README.md, docs/architecture.md $stage
+          Copy-Item scripts/install.ps1, scripts/install_codex_plugin.ps1, scripts/uninstall.ps1, README.md, docs/architecture.md $stage
           Copy-Item -Recurse examples $stage
           $zipName = "AgentAvatarFramework-${{ github.ref_name }}-windows-amd64.zip"
           Compress-Archive -Path "$stage\*" -DestinationPath $zipName -Force

@@ -1,0 +1,14 @@
+{
+  "name": "aaf-codex",
+  "version": "0.3.0",
+  "description": "Connect Codex activity to your Agent Avatar Framework desktop companion.",
+  "author": { "name": "WittyRyuji" },
+  "homepage": "https://github.com/WittyRyuji/AgentAvatarFramework",
+  "hooks": "./hooks/hooks.json",
+  "interface": {
+    "displayName": "AAF Desktop Companion",
+    "shortDescription": "Show Codex activity through your AAF avatar",
+    "developerName": "WittyRyuji",
+    "category": "Developer Tools"
+  }
+}

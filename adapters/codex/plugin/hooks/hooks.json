@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "aaf hook codex SessionStart", "commandWindows": "& \"$env:PLUGIN_ROOT/scripts/hook.ps1\" SessionStart", "timeout": 5 }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "aaf hook codex UserPromptSubmit", "commandWindows": "& \"$env:PLUGIN_ROOT/scripts/hook.ps1\" UserPromptSubmit", "timeout": 5 }] }],
+    "PreToolUse": [{ "hooks": [{ "type": "command", "command": "aaf hook codex PreToolUse", "commandWindows": "& \"$env:PLUGIN_ROOT/scripts/hook.ps1\" PreToolUse", "timeout": 5 }] }],
+    "PostToolUse": [{ "hooks": [{ "type": "command", "command": "aaf hook codex PostToolUse", "commandWindows": "& \"$env:PLUGIN_ROOT/scripts/hook.ps1\" PostToolUse", "timeout": 5 }] }],
+    "PermissionRequest": [{ "hooks": [{ "type": "command", "command": "aaf hook codex PermissionRequest", "commandWindows": "& \"$env:PLUGIN_ROOT/scripts/hook.ps1\" PermissionRequest", "timeout": 5 }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "aaf hook codex Stop", "commandWindows": "& \"$env:PLUGIN_ROOT/scripts/hook.ps1\" Stop", "timeout": 5 }] }]
+  }
+}

@@ -162,7 +162,8 @@ func LookupThreadTitle(codexHome, sessionID string) string {
 	return latest
 }
 
-// WriteConfigBundle writes ready-to-use Codex hooks.json and config.toml snippet files.
+// WriteConfigBundle writes legacy Codex hooks.json and config.toml snippets.
+// Deprecated: use WritePluginBundle for new Codex Desktop installations.
 func WriteConfigBundle(outDir, aafBinPath string) ([]string, error) {
 	if strings.TrimSpace(aafBinPath) == "" {
 		aafBinPath = "aaf"

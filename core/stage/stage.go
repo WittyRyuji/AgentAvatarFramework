@@ -35,14 +35,14 @@ type Stage struct {
 	unread         []schema.SessionSnapshot
 	activeSessions []schema.SessionSnapshot
 
-	bubble           BubbleState
-	rng              *rand.Rand
-	lastPoolIdx      map[string]int
-	pokeTimestamps   []time.Time
-	inTouchReaction  bool
-	onPostTouchAct   func(action string, delay time.Duration)
-	onReturnHome     func()
-	onVisualDirty    func()
+	bubble            BubbleState
+	rng               *rand.Rand
+	lastPoolIdx       map[string]int
+	pokeTimestamps    []time.Time
+	inTouchReaction   bool
+	onPostTouchAct    func(action string, delay time.Duration)
+	onReturnHome      func()
+	onVisualDirty     func()
 	workingStartedAt  time.Time
 	nextThoughtAt     time.Time
 	nextPeekChatterAt time.Time
@@ -276,7 +276,11 @@ func (s *Stage) ApplyFlowEvent(ev schema.FlowEvent) {
 		}
 	}
 
-	s.triggerStateFeedback(ev)
+	// Repeated tool/idle updates must not dismiss a touch or thought bubble.
+	// Real state changes and actionable notifications still take precedence.
+	if st != prevSt || (st != schema.StateIdle && st != schema.StateWorking) {
+		s.triggerStateFeedback(ev)
+	}
 	if beh == "home" || st == schema.StateIdle || onRet == nil {
 		s.ApplyAnimGraph()
 	}

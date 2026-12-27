@@ -173,3 +173,40 @@ text = "%Self%收到，%User%！"
 		t.Fatalf("expected clicking while peeking to trigger peek chatter, got (%q, %v)", z, ok)
 	}
 }
+
+func TestWorkingPokeBubbleSurvivesToolTraffic(t *testing.T) {
+	p := &avatar.Pack{
+		Config:    avatar.AvatarConfig{Hitboxes: []avatar.HitboxConfig{{ID: "head", Shape: "rect", UV: []float64{0, 0, 1, 1}}}},
+		Dialogues: avatar.DialoguesConfig{Touch: map[string][]avatar.DialogueEntry{"head": {{Text: "正在工作，龙角也可以摸一下"}}}},
+	}
+	st := New(StageOptions{Pack: p, Config: DefaultRuntimeConfig()})
+	st.ApplyFlowEvent(schema.FlowEvent{Seq: 1, State: schema.StateWorking, Reason: "UserPromptSubmit"})
+	if zone, ok := st.HandlePoke(0.5, 0.5); !ok || zone != "head" {
+		t.Fatalf("working-state click did not trigger: %s %v", zone, ok)
+	}
+	clickedAt := time.Now()
+	b := st.Bubble(clickedAt)
+	if !b.Visible || b.Body != "正在工作，龙角也可以摸一下" {
+		t.Fatalf("missing touch bubble: %+v", b)
+	}
+	// Reproduce many tool updates arriving during the first second after a click.
+	for i := 0; i < 20; i++ {
+		reason := []string{"PreToolUse", "PostToolUse", "session_read", "subagent_update"}[i%4]
+		st.ApplyFlowEvent(schema.FlowEvent{Seq: uint64(i + 2), State: schema.StateWorking, Reason: reason})
+		after := st.Bubble(clickedAt.Add(time.Duration(i*50) * time.Millisecond))
+		if !after.Visible || after.Body != b.Body || after.ExpiresAt != b.ExpiresAt {
+			t.Fatalf("%s cleared or reset the click bubble: %+v", reason, after)
+		}
+	}
+	if !st.Bubble(time.UnixMilli(b.ExpiresAt-1)).Visible || st.Bubble(time.UnixMilli(b.ExpiresAt)).Visible {
+		t.Fatal("normal bubble expiry changed")
+	}
+	st.ApplyFlowEvent(schema.FlowEvent{Seq: 22, State: schema.StateIdle})
+	if st.Bubble(time.Now()).Visible {
+		t.Fatal("a real state transition should still clear obsolete chat")
+	}
+	st.showDialogueFromPool("state:asking", nil, "asking", "等待授权", 0)
+	if b := st.Bubble(time.Now().Add(time.Hour)); !b.Visible || b.ExpiresAt != 0 {
+		t.Fatalf("asking prompt must remain sticky: %+v", b)
+	}
+}

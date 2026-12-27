@@ -1,7 +1,8 @@
 param(
     [string]$SourceDir = '',
     [switch]$NoShortcuts,
-    [switch]$LaunchRuntime
+    [switch]$LaunchRuntime,
+    [switch]$InstallCodexPlugin
 )
 
 $ErrorActionPreference = 'Stop'
@@ -66,6 +67,10 @@ if (-not $NoShortcuts) {
         $lnk.Description = $sc.Desc
         $lnk.Save()
     }
+}
+
+if ($InstallCodexPlugin) {
+    & (Join-Path $PSScriptRoot 'install_codex_plugin.ps1') -AafBinary (Join-Path $installBin 'aaf.exe')
 }
 
 if ($LaunchRuntime) {

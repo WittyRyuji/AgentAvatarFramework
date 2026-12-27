@@ -1,0 +1,12 @@
+{
+  "name": "agent-avatar-framework",
+  "interface": { "displayName": "Agent Avatar Framework" },
+  "plugins": [
+    {
+      "name": "aaf-codex",
+      "source": { "source": "local", "path": "./adapters/codex/plugin" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Developer Tools"
+    }
+  ]
+}
