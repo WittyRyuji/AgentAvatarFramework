@@ -29,7 +29,7 @@ import (
 	win "github.com/WittyRyuji/AgentAvatarFramework/platform/windows"
 )
 
-const aafVersion = "0.2.0"
+const aafVersion = "0.2.1"
 
 // runtimeController bridges core/{eventflow,avatar,stage} with platform/windows NativeWindow.
 type runtimeController struct {

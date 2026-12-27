@@ -24,7 +24,7 @@ import (
 	"github.com/WittyRyuji/AgentAvatarFramework/core/stage"
 )
 
-const cliVersion = "0.2.0"
+const cliVersion = "0.2.1"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
