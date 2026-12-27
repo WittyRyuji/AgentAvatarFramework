@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -15,6 +16,36 @@ import (
 	"github.com/WittyRyuji/AgentAvatarFramework/core/schema"
 	"github.com/WittyRyuji/AgentAvatarFramework/core/stage"
 )
+
+func TestContextMenuFitsSafeArea(t *testing.T) {
+	for _, dpi := range []float64{1, 1.25, 1.5, 2} {
+		for _, size := range [][2]int{{190, 340}, {240, 430}, {300, 535}} {
+			for _, safe := range []SafeInsets{{}, {Top: 95.0 / 340}, {Left: 0.45}, {Right: 0.45}, {Bottom: 0.65}} {
+				w, h := int(math.Round(float64(size[0])*dpi)), int(math.Round(float64(size[1])*dpi))
+				hits := RenderUIOverlay(make([]byte, w*h*4), UIOverlayInput{
+					WinW: w, WinH: h, DPIScale: dpi, SafeInsets: safe, Behavior: "peek_window_top", CurScale: 0.42,
+					Menu: ContextMenuState{Open: true, AnchorX: w - 1, AnchorY: h - 1,
+						Caps: MenuCapabilities{HasStroll: true, HasPeekSide: true, HasPeekTop: true, HasPeekBottom: true, PackCount: 2}},
+				})
+				found := map[string]bool{}
+				for _, hit := range hits {
+					found[hit.ID] = true
+					if hit.W <= 0 || hit.H <= 0 || hit.X < int(math.Ceil(safe.Left*float64(w))) ||
+						hit.Y < int(math.Ceil(safe.Top*float64(h))) ||
+						hit.X+hit.W > w-int(math.Ceil(safe.Right*float64(w))) ||
+						hit.Y+hit.H > h-int(math.Ceil(safe.Bottom*float64(h))) {
+						t.Fatalf("dpi=%.2f size=%v safe=%+v: cropped or unusable control %+v", dpi, size, safe, hit)
+					}
+				}
+				for _, id := range []string{"m_audio", "m_vol_slider", "m_stroll", "m_pin", "b_stroll", "b_side", "b_top", "b_bot", "b_home", "s_s", "s_m", "s_l", "m_next_pack", "m_settings", "m_hide", "m_quit"} {
+					if !found[id] {
+						t.Fatalf("menu action disappeared: %s", id)
+					}
+				}
+			}
+		}
+	}
+}
 
 func TestWindowTitleMatchesConversation(t *testing.T) {
 	cases := []struct {

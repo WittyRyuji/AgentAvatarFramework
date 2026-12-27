@@ -112,3 +112,31 @@ func TestComputeTaskbarAndWindowTopOffsets(t *testing.T) {
 		t.Fatalf("expected taskbar -12px shift, got %d", barShifted-barBase)
 	}
 }
+
+func TestWindowTopMenuFitsVisibleAvatarArea(t *testing.T) {
+	for _, wa := range []win.Rect{
+		{Left: 0, Top: 0, Right: 1920, Bottom: 1040},
+		{Left: -1920, Top: -1080, Right: 0, Bottom: -40},
+	} {
+		const w, h = 190, 340
+		x, y, sc := computeWindowTopPlacement(wa, wa, w, h, 0.62, 1, defaultAnchors(), 0)
+		insets := windowTopSafeInsets(x, y, w, h, wa)
+		hits := win.RenderUIOverlay(make([]byte, w*h*4), win.UIOverlayInput{
+			WinW: w, WinH: h, DPIScale: 1, Behavior: "peek_window_top", CurScale: sc, SafeInsets: insets,
+			Menu: win.ContextMenuState{Open: true, AnchorX: w / 2, AnchorY: h / 2,
+				Caps: win.MenuCapabilities{HasStroll: true, HasPeekSide: true, HasPeekTop: true, HasPeekBottom: true, PackCount: 2}},
+		})
+		foundQuit := false
+		for _, hit := range hits {
+			if hit.ID == "m_quit" {
+				foundQuit = true
+				if hit.Y < int(math.Ceil(insets.Top*h)) || hit.Y+hit.H > h {
+					t.Fatalf("monitor %+v: exit action cropped: %+v; viewport=%dx%d insets=%+v", wa, hit, w, h, insets)
+				}
+			}
+		}
+		if !foundQuit {
+			t.Fatal("exit action missing")
+		}
+	}
+}

@@ -146,17 +146,17 @@ type ContextMenuState struct {
 // UIOverlayInput bundles all state needed to draw speech bubbles, overhead status badges,
 // multi-ADE session inbox popovers, and custom context menus onto the BGRA DIBSection.
 type UIOverlayInput struct {
-	WinW       int
-	WinH       int
-	DPIScale   float64
-	SafeInsets SafeInsets
-	Behavior   string
-	State      schema.State
-	CurScale   float64
-	Bubble     stage.BubbleState
-	Menu       ContextMenuState
-	Unread     []schema.SessionSnapshot
-	InboxOpen  bool
+	WinW        int
+	WinH        int
+	DPIScale    float64
+	SafeInsets  SafeInsets
+	Behavior    string
+	State       schema.State
+	CurScale    float64
+	Bubble      stage.BubbleState
+	Menu        ContextMenuState
+	Unread      []schema.SessionSnapshot
+	InboxOpen   bool
 	TimeSec     float32
 	HoverID     string
 	Hovered     bool
@@ -808,24 +808,16 @@ func RenderUIOverlay(dst []byte, in UIOverlayInput) []UIHitRect {
 
 	// 3. Data-driven Starlit-Violet Right-Click Menu
 	if in.Menu.Open {
-		fItem := surf.createFont(int32(pxI(11.5)), fwNormal, false)
-		fTag := surf.createFont(int32(pxI(10.0)), fwSemiBold, false)
-		fBtn := surf.createFont(int32(pxI(10.5)), fwNormal, false)
-		defer procGdipDeleteFont.Call(fItem)
-		defer procGdipDeleteFont.Call(fTag)
-		defer procGdipDeleteFont.Call(fBtn)
-
 		W, H := float32(in.WinW), float32(in.WinH)
 		sL := float32(math.Ceil(in.SafeInsets.Left*float64(W))) + px(6)
 		sR := float32(math.Ceil(in.SafeInsets.Right*float64(W))) + px(6)
 		sT := float32(math.Ceil(in.SafeInsets.Top*float64(H))) + px(6)
 		sB := float32(math.Ceil(in.SafeInsets.Bottom*float64(H))) + px(6)
 
-		mw := px(164)
-		if maxW := W - sL - sR; mw > maxW && maxW >= px(132) {
-			mw = maxW
+		availW, availH := W-sL-sR, H-sT-sB
+		if availW <= 0 || availH <= 0 {
+			return hits
 		}
-		pad, volBlockH, itemH, rowH, sepH, gap := px(7), px(42), px(25), px(24), px(9), px(2.5)
 
 		type rowBtn struct{ id, label, kind, val string }
 		var behBtns []rowBtn
@@ -867,7 +859,22 @@ func RenderUIOverlay(dst []byte, in UIOverlayInput) []UIHitRect {
 		}
 		totalItems := toggleCount + plainCount
 		totalRows := len(behRows) + 1 // size row
-		mh := pad*2 + volBlockH + float32(totalItems)*itemH + float32(totalRows)*rowH + float32(sepCount)*sepH + float32(totalItems+totalRows+1)*gap
+		const basePad, baseVolumeH, baseItemH, baseRowH, baseSepH, baseGap = 7, 42, 25, 24, 9, 2.5
+		baseHeight := float32(basePad*2+baseVolumeH) + float32(totalItems)*baseItemH + float32(totalRows)*baseRowH + float32(sepCount)*baseSepH + float32(totalItems+totalRows+1)*baseGap
+		// Fit the entire menu inside the visible part of the avatar window.
+		// Clamping only its origin can push settings/hide/quit below the window.
+		// Fonts, spacing, controls and hit targets share the same fitted scale.
+		menuScale := minF32(sc, minF32(availH/baseHeight, availW/132))
+		px := func(v float32) float32 { return v * menuScale }
+		pxI := func(v float32) int { return max(1, int(math.Round(float64(px(v))))) }
+		mw, mh := minF32(px(164), availW), px(baseHeight)
+		pad, volBlockH, itemH, rowH, sepH, gap := px(basePad), px(baseVolumeH), px(baseItemH), px(baseRowH), px(baseSepH), px(baseGap)
+		fItem := surf.createFont(int32(pxI(11.5)), fwNormal, false)
+		fTag := surf.createFont(int32(pxI(10.0)), fwSemiBold, false)
+		fBtn := surf.createFont(int32(pxI(10.5)), fwNormal, false)
+		defer procGdipDeleteFont.Call(fItem)
+		defer procGdipDeleteFont.Call(fTag)
+		defer procGdipDeleteFont.Call(fBtn)
 
 		mx := clampF32(float32(in.Menu.AnchorX), sL, maxF32(sL, W-sR-mw))
 		my := clampF32(float32(in.Menu.AnchorY), sT, maxF32(sT, H-sB-mh))
