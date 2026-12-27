@@ -1501,6 +1501,7 @@ func (c *runtimeController) startBehavior(beh string) {
 		relX := 0.62
 		cfg := c.stage.Config()
 		x, y, sc := computeWindowTopPlacement(rc, targetWA, physW, physH, relX, c.win.DPIScale(), c.effectiveAnchors(), cfg.PeekWindowTopOffsetPx)
+		insets := windowTopSafeInsets(x, y, physW, physH, targetWA)
 		ch := make(chan struct{})
 		c.warpTeleport(func() {
 			c.mu.Lock()
@@ -1508,7 +1509,7 @@ func (c *runtimeController) startBehavior(beh string) {
 			c.perchHWND = hwnd
 			c.perchRelX = relX
 			c.curScale = sc
-			c.safeInsets = win.SafeInsets{}
+			c.safeInsets = insets
 			c.seamClipLeft = 0
 			c.seamClipRight = 0
 			c.mu.Unlock()
@@ -1518,6 +1519,20 @@ func (c *runtimeController) startBehavior(beh string) {
 		go c.trackPerchWindow(hwnd, ch)
 	}
 	c.refreshSettingsUI()
+}
+
+func windowTopSafeInsets(x, y, physW, physH int, wa win.Rect) win.SafeInsets {
+	var in win.SafeInsets
+	if physH > 0 && y < int(wa.Top) {
+		in.Top = math.Min(0.85, float64(int(wa.Top)-y)/float64(physH))
+	}
+	if physW > 0 && x < int(wa.Left) {
+		in.Left = math.Min(0.45, float64(int(wa.Left)-x)/float64(physW))
+	}
+	if physW > 0 && x+physW > int(wa.Right) {
+		in.Right = math.Min(0.45, float64((x+physW)-int(wa.Right))/float64(physW))
+	}
+	return in
 }
 
 // repositionActivePeek updates the desktop window in place without warp-teleporting
@@ -1582,8 +1597,10 @@ func (c *runtimeController) repositionActivePeek() {
 		if fgRC, ok := win.GetVisibleWindowRect(perchHWND); ok {
 			targetWA := win.GetMonitorForWindow(perchHWND).Work
 			x, y, sc := computeWindowTopPlacement(fgRC, targetWA, physW, physH, relX, dpi, anchors, cfg.PeekWindowTopOffsetPx)
+			insets := windowTopSafeInsets(x, y, physW, physH, targetWA)
 			c.mu.Lock()
 			c.curScale = sc
+			c.safeInsets = insets
 			c.mu.Unlock()
 			win.MoveWindowPhysical(c.win.HWND(), int32(x), int32(y))
 			c.markDirty()
@@ -1777,8 +1794,10 @@ func (c *runtimeController) trackPerchWindow(target uintptr, ch chan struct{}) {
 			targetWA := win.GetMonitorForWindow(target).Work
 			cfg := c.stage.Config()
 			x, y, sc := computeWindowTopPlacement(rc, targetWA, physW, physH, relX, c.win.DPIScale(), c.effectiveAnchors(), cfg.PeekWindowTopOffsetPx)
+			insets := windowTopSafeInsets(x, y, physW, physH, targetWA)
 			c.mu.Lock()
 			c.curScale = sc
+			c.safeInsets = insets
 			c.mu.Unlock()
 			win.MoveWindowPhysical(c.win.HWND(), int32(x), int32(y))
 		}
